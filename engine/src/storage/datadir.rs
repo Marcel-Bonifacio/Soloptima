@@ -58,6 +58,8 @@ pub fn find_data_dir(given: &str, state: &DataDirState) -> PathBuf {
     if !given.is_empty() { st.0 = "option".into(); return PathBuf::from(given); }
     let set = Value::Obj(read_settings());
     let chosen = PathBuf::from(set.gets("data_dir", ""));
+    #[cfg(windows)]
+    let chosen = plain_path(chosen);   // as 2.2 and earlier saved it
     if !chosen.as_os_str().is_empty() {
         if chosen.join("users").is_dir() { st.0 = "setting".into(); return chosen; }
         st.1 = format!("The projects folder chosen in Settings ({}) is not available, so another folder is used. Connect the drive that holds it, then restart Soloptima, or choose the folder again.", chosen.display());
@@ -102,6 +104,17 @@ pub fn settings_update(state: &DataDirState, v: &Value) -> R<()> {
     write_settings(&set)
 }
 
+/// A Windows path without the \\?\ prefix canonicalize gives it (\\?\C:\x as C:\x, \\?\UNC\server\share as \\server\share): it is
+/// stored in the settings and shown, and the file manager may not open it with the prefix. A path too long to do without keeps it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn plain_path(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str() else { return p };
+    let out = if let Some(r) = s.strip_prefix(r"\\?\UNC\") { format!(r"\\{r}") }
+        else if let Some(r) = s.strip_prefix(r"\\?\").filter(|r| r.as_bytes().get(1) == Some(&b':')) { r.to_string() }
+        else { return p };
+    if out.len() < 260 { PathBuf::from(out) } else { p }
+}
+
 /// std::filesystem::weakly_canonical: the existing part resolved, the rest only tidied
 fn weakly_canonical(p: &Path) -> PathBuf {
     let mut existing = p.to_path_buf();
@@ -113,6 +126,8 @@ fn weakly_canonical(p: &Path) -> PathBuf {
         }
     }
     let mut out = fs::canonicalize(&existing).unwrap_or(existing);
+    #[cfg(windows)]
+    { out = plain_path(out); }
     for part in rest.into_iter().rev() {
         match Path::new(&part).components().next() {
             Some(Component::ParentDir) => { out.pop(); }
@@ -226,5 +241,22 @@ pub fn change_data_dir(store: &Storage, state: &DataDirState, path: &str, mode: 
     o.set("copied", copied);
     o.set("profiles", profiles(&to));
     Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_verbatim_prefix_is_dropped_unless_the_path_needs_it() {
+        let p = |s: &str| plain_path(PathBuf::from(s)).to_string_lossy().into_owned();
+        assert_eq!(p(r"\\?\C:\Users\me\Soloptima"), r"C:\Users\me\Soloptima");
+        assert_eq!(p(r"\\?\UNC\server\share\Soloptima"), r"\\server\share\Soloptima");
+        assert_eq!(p(r"C:\Users\me"), r"C:\Users\me");
+        assert_eq!(p(r"\\?\Volume{1234}\x"), r"\\?\Volume{1234}\x");   // no drive letter: kept
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(p(&long), long);
+        assert_eq!(p("/home/me/data"), "/home/me/data");
+    }
 }
 
