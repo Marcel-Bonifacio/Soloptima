@@ -1,6 +1,7 @@
 //! Rolling-horizon dynamic programme over the battery's stored energy for the predictive EMS (Planner in src/ems.cpp). It
 //! minimises fuel, genset run-hours, battery wear and unserved energy across the forecast horizon. The real-time layer that
 //! follows the plan and compensates forecast errors is in dispatch.rs.
+use super::grid::fuel_cost_l;
 use super::{clamp, mn, mx, Fleet, FuelTable, GridHour};
 use crate::{DieselParams, EconParams, Project};
 
@@ -12,9 +13,12 @@ pub struct PlanInput {
     pub pb: f64,
     /// one-way battery efficiency
     pub eta: f64,
+    /// per litre of fuel, with its carbon and pollutant costs; O&M per run-hour and per kWh, and the escalation of a mixed
+    /// fleet's own O&M rates; all at the prices of the year planned (`set_year`)
     pub fuel_price: f64,
     pub om_unit_hour: f64,
     pub om_kwh: f64,
+    pub om_f: f64,
     pub cycle_cost: f64,
     pub voll: f64,
     /// value of lost non-critical load, and the non-critical load of each hour of the horizon (empty: all load is critical),
@@ -57,6 +61,7 @@ pub fn plan_input(p: &Project, fuel: &FuelTable) -> PlanInput {
         fuel_price: p.econ.fuel_price,
         om_unit_hour: p.econ.diesel_om_unit_hour,
         om_kwh: p.econ.diesel_om_kwh,
+        om_f: 1.0,
         // Wear cost per kWh discharged: replacement cost spread over the cycle life at its rated depth of discharge, or with a
         // cycle-life curve over the energy to end of life of cycles across the SOC window.
         cycle_cost: if p.bess.cycle_curve.is_empty() { p.econ.bess_replace_kwh / mx(1.0, p.bess.cycle_life * p.bess.cycle_life_dod) }
@@ -82,6 +87,16 @@ pub fn plan_input(p: &Project, fuel: &FuelTable) -> PlanInput {
 }
 
 impl PlanInput {
+    /// The genset costs of project year `year` (fuel and O&M escalated, the carbon and pollutant prices on the fuel), as the
+    /// grid's merit order prices genset energy that year, and the terminal value with them. `fuel`: the main group's.
+    pub fn set_year(&mut self, p: &Project, fuel: &FuelTable, year: i32) {
+        let ec = &p.econ;
+        self.om_f = (1.0 + ec.om_escalation).powf(f64::from(year - 1));
+        self.fuel_price = fuel_cost_l(ec, year);
+        self.om_unit_hour = ec.diesel_om_unit_hour * self.om_f;
+        self.om_kwh = ec.diesel_om_kwh * self.om_f;
+        self.terminal_per_kwh = p.ems.terminal_value * self.eta * (fuel.at(0.75) / 0.75 * self.fuel_price + self.om_kwh);
+    }
     /// Whether the frequency reserve is held in hour j of the horizon (while the grid is up)
     fn fr_up(&self, j: usize) -> bool { self.fr_kw > 0.0 && self.grid.get(j).is_some_and(|g| g.up) }
     /// The cost of ending an hour at stored energy e outside the frequency reserve's band: per kWh outside it, a soft limit so a
@@ -190,7 +205,7 @@ impl<'a> Planner<'a> {
         // O&M per run-hour and per kWh: one rate, or in a mixed fleet each group's rate for its units and its share of the output
         let cost = if fl.is_mixed() && u > 0 {
             let om: f64 = fl.online(u).iter().zip(&fl.groups).map(|(&n, g)| f64::from(n) * (g.om_unit_hour + g.unit_kw * geff / cap * g.om_kwh)).sum();
-            fuel * i.fuel_price + om + lost + mx(b, 0.0) * i.cycle_cost
+            fuel * i.fuel_price + om * i.om_f + lost + mx(b, 0.0) * i.cycle_cost
         } else { fuel * i.fuel_price + f64::from(u) * i.om_unit_hour + geff * i.om_kwh + lost + mx(b, 0.0) * i.cycle_cost };
         (if gh.is_some() { cost + grid_cost } else { cost }, u)
     }

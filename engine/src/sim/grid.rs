@@ -31,16 +31,21 @@ impl GensetCost {
     /// Of genset group `g` (the first of the merit order) in project year `year` (fuel and O&M escalated, the carbon price
     /// on the fuel's CO2 and the pollutant prices on its other emissions)
     pub fn of_year(ec: &EconParams, g: &UnitGroup, year: i32) -> GensetCost {
-        let y = f64::from(year - 1);
-        let mut per_l = ec.fuel_price * (1.0 + ec.fuel_escalation).powf(y) + ec.co2_kg_per_l * ec.carbon_price_t / 1000.0;
-        // the pollutant prices on the fuel's NOx, SOx, PM2.5 and CO, as the carbon price (only when set)
-        let pollut = (ec.nox_g_per_l * ec.nox_price_kg + ec.sox_g_per_l * ec.sox_price_kg + ec.pm25_g_per_l * ec.pm25_price_kg
-            + ec.co_g_per_l * ec.co_price_kg) / 1000.0;
-        if pollut > 0.0 { per_l += pollut; }
-        GensetCost { fuel: g.fuel.clone(), per_l, om_kwh: g.om_kwh * (1.0 + ec.om_escalation).powf(y) }
+        GensetCost { fuel: g.fuel.clone(), per_l: fuel_cost_l(ec, year), om_kwh: g.om_kwh * (1.0 + ec.om_escalation).powf(f64::from(year - 1)) }
     }
     /// per kWh at loading `lf` (share of the online rating)
     pub fn kwh(&self, lf: f64) -> f64 { self.fuel.at(lf) / lf * self.per_l + self.om_kwh }
+}
+
+/// The cost of a litre of fuel in project year `year`: its price escalated, the carbon price on its CO2 and the pollutant
+/// prices on its other emissions
+pub fn fuel_cost_l(ec: &EconParams, year: i32) -> f64 {
+    let mut per_l = ec.fuel_price * (1.0 + ec.fuel_escalation).powf(f64::from(year - 1)) + ec.co2_kg_per_l * ec.carbon_price_t / 1000.0;
+    // the pollutant prices on the fuel's NOx, SOx, PM2.5 and CO, as the carbon price (only when set)
+    let pollut = (ec.nox_g_per_l * ec.nox_price_kg + ec.sox_g_per_l * ec.sox_price_kg + ec.pm25_g_per_l * ec.pm25_price_kg
+        + ec.co_g_per_l * ec.co_price_kg) / 1000.0;
+    if pollut > 0.0 { per_l += pollut; }
+    per_l
 }
 
 /// Loading of the units a genset need of `kw` would commit (units of `unit_kw`, at least `min_load`); 75 % without a need

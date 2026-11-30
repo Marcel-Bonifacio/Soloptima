@@ -82,7 +82,7 @@ pub fn resilience(p: &Project, inp: &SimInput, s: &Sizing, rs: &ResilienceSettin
     let has_bess = s.has_bess();
     let enom = if has_bess { s.bess_kwh * bp.soh_init } else { 0.0 };
     let (emin, emax, pb, eta) = (enom * bp.soc_min, enom * bp.soc_max, if has_bess { s.bess_kw } else { 0.0 }, bp.rte.sqrt());
-    let e_at = |t: usize| if !has_bess { 0.0 } else if t == 0 { clamp(s.bess_kwh * bp.soc_init, emin, emax) } else { clamp(h.soc[t - 1] * enom, emin, emax) };
+    let e_at = |t: usize| if !has_bess { 0.0 } else if t == 0 { clamp(enom * bp.soc_init, emin, emax) } else { clamp(h.soc[t - 1] * enom, emin, emax) };
 
     // The gensets: every combination of working units of each group (merit order), and its chance at each outage length
     let dgs = s.diesel(&p.dg);

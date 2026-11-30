@@ -181,7 +181,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
     let mut prev_gen = 0.0f64;
     let mut units_hour0 = 0i32;   // units online at the start of the hour
     let mut soh = if has_bess { bp.soh_init } else { 1.0 };
-    let mut e = if has_bess { s.bess_kwh * bp.soc_init } else { 0.0 };
+    let mut e = if has_bess { s.bess_kwh * soh * bp.soc_init } else { 0.0 };   // SOC is a share of the aged capacity
     let mut prev_units = 0i32;
     let mut cc_hold = false;   // cycle charging: gensets are charging the battery toward the setpoint, so it holds its energy
 
@@ -255,6 +255,8 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         // whether the grid goes before the gensets.
         gy = has_grid.then(|| grid_year(&p.grid, yr, p.econ.carbon_price_t, GensetCost::of_year(&p.econ, &fleet.groups[0], yr), gy.as_ref()));
         if let Some(g) = &gy { y.grid_up_h = g.up.iter().filter(|u| **u).count() as f64; y.grid_outages = g.outages(); }
+        // the plan weighs genset energy at the same prices of the year as the grid's merit order
+        if pred { pin.set_year(p, &fuel, yr); }
         pin.e_min = emin; pin.e_max = emax; pin.pb = pb;
         // The frequency reserve is held only by a battery with the power and the energy band for it (this year's capacity).
         let fr_year = fr_on && fr_fits(pb, emin, emax, fr_kw, fr_lo, fr_hi);
@@ -342,6 +344,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                 }
             }
             let (mut dis_limit, mut want_gch, mut soc_tgt, mut b_plan) = (dis_cap, 0.0, 0.0, 0.0);
+            let mut pv_plan = 0.0;   // the PV and wind surplus the predictive plan's charging counts on
             let (mut u_floor, mut u_tgt) = (0i32, 0i32);
             if pred {
                 let fc = fcp.expect("forecaster");
@@ -386,7 +389,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                 b_plan = if e > e_tgt { (e - e_tgt) * eta / dt } else { -(e_tgt - e) / eta / dt };
                 let err = (l - ppv) - (lfc[j] - pfc[j]);
                 if yr == 1 { r.fc.net_error_kwh += err.abs() * dt; }
-                if b_plan >= 0.0 { dis_limit = mn(dis_cap, b_plan); } else { dis_limit = 0.0; want_gch = mx(0.0, mn(ch_cap, -b_plan) - mx(0.0, ppv - l)); }
+                if b_plan >= 0.0 { dis_limit = mn(dis_cap, b_plan); } else { dis_limit = 0.0; pv_plan = mx(0.0, ppv - l); want_gch = mx(0.0, mn(ch_cap, -b_plan) - pv_plan); }
                 u_tgt = u_plan[j];
                 if em.firm_commitment { u_floor = u_tgt; }
             } else if cc {
@@ -526,8 +529,10 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
             // Cycle charging: share of the hour the battery spent discharging when it ran empty within it (1 otherwise).
             let t_dis = if cc && !cc_hold && dis > 0.0 && e - dis * dt / eta <= lo_e + 1e-6 * enom { dis / mn(pbr, deficit) } else { 1.0 };
             if u > 0 && ((want_gch > 0.0 && (dis <= 0.0 || (cc && cc_hold))) || t_dis < 1.0) {
+                // The charging asked less what PV, wind and the gensets' minimum already put in: cycle charging asks all of it,
+                // the plan only beyond the surplus it counted on, so PV the gensets' minimum displaced into the battery comes off
                 let room = if t_dis < 1.0 { mn((1.0 - t_dis) * c_idle, (esp - (e - dis * dt / eta)) / eta / dt) - pv_ch - g_ch }
-                           else { mn(ch_cap - pv_ch - g_ch, want_gch - (if cc { pv_ch } else { 0.0 }) - g_ch) };
+                           else { mn(ch_cap - pv_ch - g_ch, want_gch - mx(0.0, pv_ch - pv_plan) - g_ch) };
                 let head = ghi - (g_load + g_excess);
                 g_delib = mx(0.0, mn(room, head));
                 g_ch += g_delib;

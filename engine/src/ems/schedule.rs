@@ -99,6 +99,7 @@ pub fn day_ahead_schedule(p: &Project, s: &Sizing, f: &Value, soc_now: f64, load
     let fleet = Fleet::new(&p.dg, &p.econ)?;
     let mut planner = Planner::with_fleet(&p.dg, fleet.clone());
     let mut pin = plan_input(p, &fuel);
+    pin.set_year(p, &fuel, 1);   // year-1 genset costs with the carbon price, as the grid's below
     let eta = pin.eta;
     let has_bess = s.has_bess();
     pin.e_min = if has_bess { s.bess_kwh * p.bess.soc_min } else { 0.0 };
