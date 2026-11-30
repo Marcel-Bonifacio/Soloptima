@@ -19,7 +19,8 @@ hexadecimal floats are refused (details in `docs/ipc.md`).
 
 Some answers now differ from version 1 on purpose. Where a change moved a parity fixture, the fixture was written again by the
 Rust engine (`SOLOPTIMA_BLESS=1`, `engine/tests/common/bless.rs`), so for these cases the parity tests guard against
-unplanned change, not against version 1. Year 1 of a project without wind is as in version 1.
+unplanned change, not against version 1. Year 1 of a project without wind was as in version 1 until the PV fixes of the 2.2
+review (the last four rows).
 
 | Change | What moves in an existing project |
 |---|---|
@@ -28,6 +29,10 @@ unplanned change, not against version 1. Year 1 of a project without wind is as 
 | Inverter clipping is given back as the modules degrade (the AC rating does not degrade) | PV energy from year 2 on in projects that clip (high DC/AC ratio); year 1 unchanged |
 | Cost per genset start (0 by default) | Nothing until a cost is entered; then O&M, NPC and LCOE. The dispatch does not change: the cost is not part of the EMS plan |
 | Features added in 2.1 (grid, sub-hourly steps, mixed fleets, outages, reserve energy) | Nothing while they are off |
+| Hours with the sun below 5° at mid-hour keep the weather file's own DNI; before, all of their GHI counted as diffuse | Every project whose weather has DNI and DHI (PVGIS and NASA POWER do). Fixed tables at low tilt lose a little, as the low sun is mostly behind them (example project -0.02 %); trackers gain a little (+0.01 to +0.03 %). The *local time weather* PV case, whose weather is an hour off the sun on purpose, moves -0.37 %. This is the only change here that moves the simulation, optimiser, forecast, EMS and P50/P90 fixtures: energy and money within 0.05 %, counts such as genset starts by a few, and the early-morning PV samples of the forecasters, which are small numbers, by up to 20 % |
+| Trackers on a tilted axis turn to the sun with the axis rising towards its azimuth, as the help text and the module plane have it; the rotation took the opposite sign | Trackers with an axis tilt: rotation, backtracking and row shading. PV cases *tracker slope* (4° axis, 6° across) +0.29 % and *tracker tilted axis* (10°) +0.02 %, before the low-sun change above |
+| East-west pairs are shaded at their real spacing: each face runs at half the GCR, as the pairs stand ridge to ridge at twice the row pitch | East-west areas with row shading lose less beam and, with diffuse row shading, see more sky; most at high GCR. The *east west tables* case (GCR 0.45, 10°, no diffuse row shading) does not move from this, since its rows shade each other only with the sun below 5° |
+| Layout positions on the WGS84 ellipsoid (they took equatorial metres per degree); the electrical near-shading models weigh each table by its modules; canopy tables (carports, roof faces) on one plane at their tilt; no shade point below its roof or ground | Projects with objects or own orientations on the layout map. PV cases with objects move by at most 0.002 % (*near objects tables horizon* +0.0015 %, *near objects no tables* -0.0011 %, *own tilt and canopy areas with objects* -0.0005 %), from the positions at 7° N and, in the last, the plane of its canopy; the cases use the linear electrical model |
 
 ## How the engine is checked
 
