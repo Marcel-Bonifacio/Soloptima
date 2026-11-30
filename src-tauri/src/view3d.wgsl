@@ -40,6 +40,9 @@ fn sunlit(wp: vec3<f32>) -> f32 {
   let l = u.light * vec4<f32>(wp, 1.0);
   let uv = vec2<f32>(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
   if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return 1.0; }
+  // past the far end of the light box (depth 0 nearest the sun, view3d.rs, light): nothing there to cast a shadow, but the
+  // cleared map would compare as one (the image reaches beyond the box, away from a low sun)
+  if (l.z > 1.0) { return 1.0; }
   let t = 1.0 / f32(textureDimensions(smap).x);
   var s = 0.0;
   for (var i = -1; i <= 1; i++) {

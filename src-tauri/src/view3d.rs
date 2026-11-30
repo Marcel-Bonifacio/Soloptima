@@ -542,6 +542,34 @@ mod tests {
         assert!(set_ground(&mut g, &[]).is_ok() && g.ground_tex.is_none() && g.ground_quad.is_none(), "empty clears it");
     }
 
+    // under a low sun the image beyond the sun's view of the scene, on the side away from it, is lit, not a dark band;
+    // skipped on a machine without a graphics adapter
+    #[test]
+    fn ground_past_the_light_box_is_lit() {
+        let Ok(mut g) = init() else { eprintln!("no graphics adapter: skipped"); return };
+        let mut b = Vec::new();
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        for [x, y] in [[-400.0f32, -400.0], [400.0, -400.0], [400.0, 400.0], [-400.0, 400.0]] { for c in [x, y, 0.0] { b.extend_from_slice(&c.to_le_bytes()); } }
+        for _ in 0..16 { b.extend_from_slice(&[200, 100, 50, 255]); }
+        set_ground(&mut g, &b).unwrap();
+        // a 2 m box in a scene of radius 20 m, the sun from the east 10 deg high
+        let mut mesh = vec![0u8; 8];
+        for p in [[-1.0f32, -1.0, 2.0], [1.0, -1.0, 2.0], [1.0, 1.0, 2.0], [-1.0, -1.0, 2.0], [1.0, 1.0, 2.0], [-1.0, 1.0, 2.0]] {
+            for x in [p[0], p[1], p[2], 0.0, 0.0] { mesh.extend_from_slice(&x.to_le_bytes()); }
+            mesh.extend_from_slice(&[200, 40, 40, 255]);
+        }
+        mesh[0..4].copy_from_slice(&6u32.to_le_bytes());
+        mesh[4..8].copy_from_slice(&20f32.to_le_bytes());
+        set_scene(&mut g, &mesh, false).unwrap();
+        let r = 10f64.to_radians();
+        let px = render(&mut g, &View { w: 200, h: 200, az: 180.0, el: 89.0, dist: 400.0, target: [0.0; 3], sun: [r.cos(), 0.0, r.sin()], day: true, cells: [6.0, 12.0] }).unwrap();
+        let at = |x: usize, y: usize| { let i = (y * 200 + x) * 4; [px[i] as i32, px[i + 1] as i32, px[i + 2] as i32] };
+        // 60 m west and east of the centre: inside the sun's beam across it, beyond the light box along it
+        let (west, east) = (at(73, 100), at(127, 100));
+        assert!((west[0] - 200).abs() <= 2 && (east[0] - 200).abs() <= 2, "west {west:?}, east {east:?}");
+    }
+
     // whatever the page sends, the shell answers an error or a frame and never panics; skipped without a graphics adapter
     #[test]
     fn hostile_input_never_panics() {
