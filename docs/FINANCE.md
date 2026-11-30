@@ -121,7 +121,7 @@ equity_t      = investor_t + sponsor_t                                 at t = 0,
 | LPPA (nominal / real) | PV(revenue) / PV(billed energy). Revenue is discounted at the nominal rate n. Energy is discounted at n for the nominal value and at the real rate (1 + n)/(1 + i) − 1 for the real value. |
 | LCOE (nominal / real) | PV(capex + opex − recoverable VAT refunded in year 1 − terminal value) / PV(delivered energy), discounted as for LPPA. Unlevered and pre-tax. |
 | PLN-style levelised tariff | Annuity of the tariff series, as in PLN evaluation forms. Not energy-weighted. |
-| Tariff solving | Bisection on a multiplier of the tariff so that the equity (or project) IRR equals the target. |
+| Tariff solving | Bisection on a multiplier of the tariff so that the equity (or project) IRR equals the target. A case with no IRR counts as above the target when its cash flow still has a positive value discounted at 1,000 % (no equity left at stake, as when DSCR-sized debt covers the whole cost) and below it otherwise, so the IRR keeps rising with the tariff and the search does not step over a solution. |
 | Host savings | Σ(diesel-only cost − cost with the plant) / Σ diesel-only cost, and its NPV. |
 | Period DSCR | CFADS_p / DS_p of each debt period; the lowest over the tenor (debt periods only). |
 | Sponsor / investor IRR | IRR of each partner's after-tax cash flow, and the year of the flip (partnership flip only). |

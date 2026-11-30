@@ -69,6 +69,22 @@ fn exceedance_matches_cpp() {
 }
 
 #[test]
+fn a_solved_tariff_gives_the_revenue_of_the_finance_page() {
+    // the tariff solved on every simulated year, as the finance page solves it, not on year 1 repeated
+    let mut doc = Value::parse(&read("../web/examples/example_study.json")).unwrap();
+    merge(&mut doc, &Value::parse(r#"{"finance":{"model":"ppa","solve":true,"take_or_pay":0.7,"target_irr":0.12}}"#).unwrap());
+    let p = parse_project(&doc);
+    assert!(p.sim.all_years);
+    let page = soloptima_engine::api::run_simulation(&p, &doc).unwrap();
+    let want = page.at("finance").at("years").idx(1).get("revenue", f64::NAN);
+    let years = years_of(&p, &Value::parse("[[2020, 0.97, 0, 1], [2021, 1.03, 0, 1]]").unwrap());
+    let r = resource_years(&p, &doc, &years, &UncertaintyBudget::default(), &Progress::default()).unwrap();
+    let got = r.at("anchor").get("revenue", f64::NAN);
+    assert!((got - want).abs() <= 1e-9 * want.abs(), "{got} against {want}");
+    assert_eq!(r.at("stats").at("revenue").get("p50", f64::NAN), got);
+}
+
+#[test]
 fn cancel_stops_the_run() {
     let p = parse_project(&Value::parse(&read("../web/examples/example_study.json")).unwrap());
     let years = vec![WeatherYear { year: 2020, wx: p.wx.clone() }, WeatherYear { year: 2021, wx: p.wx.clone() }];

@@ -61,6 +61,8 @@ pub(super) fn economics(p: &Project, dg: &DieselParams, s: &Sizing, soh: f64, r:
         if yr == ec.inverter_replacement_year && s.pv_kwp > 0.0 && yr < n_life { y.c_replace += inv_kwac * ec.inverter_replacement_kwac; }
         if yr == ec.pcs_replacement_year && has_bess && yr < n_life { y.c_replace += s.bess_kw * ec.pcs_replacement_kw; }
         if has_wind && ec.wind_life >= 1.0 && yr % (ec.wind_life as i32) == 0 && yr < n_life { y.c_replace += e.capex_wind; }
+        // PV that reaches the end of its life within the project is replaced at its capex, as the turbines are
+        if s.pv_kwp > 0.0 && ec.pv_life >= 1.0 && yr % (ec.pv_life as i32) == 0 && yr < n_life { y.c_replace += e.capex_pv; }
         if y.bess_replaced {
             let cost = s.bess_kwh * ec.bess_replace_kwh * (1.0 - ec.bess_cost_decline).powf(f64::from(yr));
             y.c_replace += cost;
@@ -73,7 +75,11 @@ pub(super) fn economics(p: &Project, dg: &DieselParams, s: &Sizing, soh: f64, r:
             // Linear salvage of remaining life: battery by state of health above the replacement threshold (against the SOH it
             // was installed at), PV and wind by calendar life.
             if has_bess && soh0 > soh_repl { y.c_salvage -= last_bess_cost * clamp((soh - soh_repl) / (soh0 - soh_repl), 0.0, 1.0); }
-            if ec.pv_life > f64::from(n_life) { y.c_salvage -= e.capex_pv * (ec.pv_life - f64::from(n_life)) / ec.pv_life; }
+            // the PV in service: the original one, or the last replacement
+            if ec.pv_life >= 1.0 {
+                let used = f64::from(n_life) % ec.pv_life;
+                if used > 0.0 { y.c_salvage -= e.capex_pv * (ec.pv_life - used) / ec.pv_life; }
+            }
             if has_wind && ec.wind_life >= 1.0 {
                 let used = f64::from(n_life) % ec.wind_life;
                 if used > 0.0 { y.c_salvage -= e.capex_wind * (ec.wind_life - used) / ec.wind_life; }

@@ -177,13 +177,17 @@ export function monthlyChart(S, c) {
 
 export function cashChart(S, cur, c) {
   const R = S.result, B = S.baseline, yrs = R.years.map((y) => y.year), cf = (k) => R.years.map((y) => -y[k]);
+  // the line is the diesel-only total yearly cost, so the bars add up to the hybrid's: carbon, pollutants, net grid cost and
+  // the reserve revenue go into one bar
+  const other = R.years.map((y) => -(y.c_total - y.c_fuel - y.c_om - y.c_replace - y.c_salvage));
   const traces = [
     { type: 'bar', name: 'Capex', x: [0], y: [-R.econ.capex_total], marker: { color: c.text2 } },
     { type: 'bar', name: 'Fuel', x: yrs, y: cf('c_fuel'), marker: { color: c.gen } },
     { type: 'bar', name: 'O&M', x: yrs, y: cf('c_om'), marker: { color: c.bess } },
     { type: 'bar', name: 'Replacements', x: yrs, y: cf('c_replace'), marker: { color: c.soc } },
     { type: 'bar', name: 'Salvage', x: yrs, y: cf('c_salvage'), marker: { color: c.pv } },
-    { type: 'scatter', mode: 'lines', name: 'Diesel-only fuel + O&M', x: B.years.map((y) => y.year), y: B.years.map((y) => -y.c_total), line: { color: c.unmet, dash: 'dot', width: 2 } },
+    ...(other.some((v) => Math.abs(v) > 1e-6) ? [{ type: 'bar', name: 'Carbon, pollutants, grid', x: yrs, y: other, marker: { color: c.curt } }] : []),
+    { type: 'scatter', mode: 'lines', name: 'Diesel-only total cost', x: B.years.map((y) => y.year), y: B.years.map((y) => -y.c_total), line: { color: c.unmet, dash: 'dot', width: 2 } },
   ].map((t) => ({ ...t, hovertemplate: 'year %{x}: %{y:,.0f} ' + cur + '<extra>' + t.name + '</extra>' }));
   return { traces, layout: { barmode: 'relative', yaxis: { title: { text: cur + ' (negative = cost)' } }, xaxis: { title: { text: 'Project year' } } } };
 }
