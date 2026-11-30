@@ -18,7 +18,7 @@ use crate::json::{fmt_g, Error, Value};
 use crate::model::Project;
 use crate::pv::{clearsky_pv_per_kwp, compute_pv_profile, wind_per_turbine};
 use crate::sim::{clamp, comparison_to_json, compare, mx, result_to_json, simulate};
-use eval::{cand_json, check_sensitivity, linspace, score, size_key, type_key, type_label, Candidate, SENS_VARS};
+use eval::{better, cand_json, check_sensitivity, linspace, rank, size_key, type_key, type_label, Candidate, SENS_VARS};
 use search::{search, Inputs, SearchOut};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
@@ -357,9 +357,9 @@ fn run(p0: &Project, o: &OptSettings, prog: &Progress) -> Result<Value, Error> {
     let mut feas: Vec<Candidate> = Vec::new();
     let mut seen = BTreeSet::new();   // de-duplicate revisited points
     for c in main.grid.iter().chain(&main.refined) {
-        if c.feasible && seen.insert(size_key(&c.s, c.rating())) { feas.push(c.clone()); }
+        if c.feasible && seen.insert(size_key(o, &c.s, c.rating())) { feas.push(c.clone()); }
     }
-    cxxsort::sort(&mut feas, |a, b| score(a, &o.objective) < score(b, &o.objective));
+    cxxsort::sort(&mut feas, |a, b| better(a, b, &o.objective));
     out.set("ranked", feas.iter().take(100).map(cand_json).collect::<Vec<_>>());
     out.set("n_feasible", feas.len());
     out.set("n_evaluated", main.grid.len() + main.refined.len());
@@ -408,7 +408,7 @@ fn run(p0: &Project, o: &OptSettings, prog: &Progress) -> Result<Value, Error> {
         }
         out.set("at_boundary", edge);
         let pb = b.rating().map(|k| rated(p0, &o.gen_ratings[k]));
-        let full = simulate(pb.as_ref().unwrap_or(p0), &inp.sim(None), &b.s, true)?;
+        let full = simulate(pb.as_ref().unwrap_or(p0), &inp.sim(main.fc.as_ref().map(|f| f as _)), &b.s, true)?;
         out.set("best_detail", result_to_json(&full, true));
         out.set("comparison", comparison_to_json(&compare(&full, &main.base)));
     } else {
@@ -472,7 +472,7 @@ fn two_way_map(p0: &Project, o: &OptSettings, prog: &Progress, inp: &Inputs, mai
             if fixed {
                 let (base, cands) = search::evaluate_sizes(&p, inp, o, prog, &sizes)?;
                 let win = cands.iter().enumerate().filter(|c| c.1.feasible)
-                    .min_by(|a, b| score(a.1, &o.objective).partial_cmp(&score(b.1, &o.objective)).unwrap_or(std::cmp::Ordering::Equal));
+                    .min_by(|a, b| rank(a.1, b.1, &o.objective));
                 cell.set("best", win.map_or(Value::Null, |w| cand_json(w.1)));
                 cell.set("type", win.map_or(Value::Null, |w| designs[w.0].0.as_str().into()));
                 cell.set("npc", cands.iter().map(|c| c.npc).collect::<Vec<_>>());

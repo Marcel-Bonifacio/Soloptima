@@ -99,6 +99,7 @@ pub fn day_ahead_schedule(p: &Project, s: &Sizing, f: &Value, soc_now: f64, load
     let fleet = Fleet::new(&p.dg, &p.econ)?;
     let mut planner = Planner::with_fleet(&p.dg, fleet.clone());
     let mut pin = plan_input(p, &fuel);
+    pin.set_year(p, &fuel, 1);   // year-1 genset costs with the carbon price, as the grid's below
     let eta = pin.eta;
     let has_bess = s.has_bess();
     pin.e_min = if has_bess { s.bess_kwh * p.bess.soc_min } else { 0.0 };
@@ -111,7 +112,7 @@ pub fn day_ahead_schedule(p: &Project, s: &Sizing, f: &Value, soc_now: f64, load
     // A grid connection at year-1 prices with its daily outage pattern (random outages are not foreseen)
     if p.grid.enabled {
         let g = grid_year(&p.grid, 1, p.econ.carbon_price_t, GensetCost::of_year(&p.econ, &fleet.groups[0], 1), None);
-        pin.grid = (0..n).map(|k| g.hour_at(lhour[k], true, fleet.loading(lfc[k] - re[k]))).collect();
+        pin.grid = (0..n).map(|k| g.hour_at(lhour[k], true, fleet.cost_point(lfc[k] - re[k]))).collect();
     }
     // A critical share below 1: the plan sheds the non-critical load first, and all of it in hours the grid is planned down
     // with critical-only supply (as the simulation)

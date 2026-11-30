@@ -1,6 +1,6 @@
 //! One search over the sizes of one project: the baseline, then the grid with pattern search or a metaheuristic (meta.rs).
 //! Candidates are simulated in parallel; each result goes to the slot of its index, so the order never depends on threads.
-use super::eval::{evaluate, linspace, score, Candidate, Ctx};
+use super::eval::{better, evaluate, linspace, Candidate, Ctx};
 use super::{gen_counts, meta, rated, rating_idx, OptSettings, Progress};
 use crate::forecast::Forecaster;
 use crate::json::{Error, Value};
@@ -40,6 +40,8 @@ pub(crate) struct SearchOut {
     pub runs: Option<Value>,
     /// MOPSO front quality (with the front statistics only)
     pub quality: Option<Value>,
+    /// the forecaster of a predictive EMS, for the best design's run with its hourly detail
+    pub fc: Option<Forecaster>,
 }
 
 /// A size and the index of its genset rating among the candidates (None: the project's rating)
@@ -59,22 +61,22 @@ pub(crate) fn par_eval(cx: &Ctx, sizes: &[Pick], on_cancel: Option<fn(&Pick) -> 
 
 pub(crate) fn keep_best(v: &[Candidate], obj: &str, best: &mut Candidate, found: &mut bool) {
     for c in v {
-        if c.feasible && (!*found || score(c, obj) < score(best, obj)) { *best = c.clone(); *found = true; }
+        if c.feasible && (!*found || better(c, best, obj)) { *best = c.clone(); *found = true; }
     }
 }
 
 /// The given sizes of one project simulated against its own diesel-only baseline (the fixed designs of a two-way map)
 pub(crate) fn evaluate_sizes(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, sizes: &[Pick]) -> Result<(SimResult, Vec<Candidate>), Error> {
-    with_ctx(p, inp, o, prog, |cx| par_eval(cx, sizes, None))
+    with_ctx(p, inp, o, prog, forecaster(p, inp).as_ref(), |cx| par_eval(cx, sizes, None))
 }
 
-/// What every search of a project shares: one forecaster, the diesel-only baseline and the project at each genset rating.
-/// Runs `f` with them and returns the baseline with its answer.
-fn with_ctx<T>(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, f: impl FnOnce(&Ctx) -> Result<T, Error>) -> Result<(SimResult, T), Error> {
-    let fc = forecaster(p, inp);
-    let base = simulate(p, &inp.sim(fc.as_ref().map(|f| f as _)), &Sizing::default(), false)?;
+/// What every search of a project shares: one forecaster (`fc`), the diesel-only baseline and the project at each genset
+/// rating. Runs `f` with them and returns the baseline with its answer.
+fn with_ctx<T>(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, fc: Option<&Forecaster>, f: impl FnOnce(&Ctx) -> Result<T, Error>)
+    -> Result<(SimResult, T), Error> {
+    let base = simulate(p, &inp.sim(fc.map(|f| f as _)), &Sizing::default(), false)?;
     let rated = rated_all(p, o);
-    let cx = Ctx { p, o, prog, pv: &inp.pv, clip: &inp.clip, cs: &inp.cs, wind: &inp.wind, fc: fc.as_ref(), base: &base, rated: &rated };
+    let cx = Ctx { p, o, prog, pv: &inp.pv, clip: &inp.clip, cs: &inp.cs, wind: &inp.wind, fc, base: &base, rated: &rated };
     let t = f(&cx)?;
     Ok((base, t))
 }
@@ -89,7 +91,9 @@ fn rated_all(p: &Project, o: &OptSettings) -> Vec<Project> { o.gen_ratings.iter(
 
 pub(crate) fn search(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, detail: bool) -> Result<SearchOut, Error> {
     let mut out = SearchOut::default();
-    (out.base, ()) = with_ctx(p, inp, o, prog, |cx| if o.algorithm == "grid" { search_grid(cx, detail, &mut out) } else { meta::search_meta(cx, &mut out) })?;
+    let fc = forecaster(p, inp);
+    (out.base, ()) = with_ctx(p, inp, o, prog, fc.as_ref(), |cx| if o.algorithm == "grid" { search_grid(cx, detail, &mut out) } else { meta::search_meta(cx, &mut out) })?;
+    out.fc = fc;
     Ok(out)
 }
 
@@ -121,7 +125,6 @@ fn search_grid(cx: &Ctx, detail: bool, out: &mut SearchOut) -> Result<(), Error>
     keep_best(&out.grid, &o.objective, &mut out.best, &mut out.found);
 
     if !(o.refine && out.found && !prog.cancel.load(Relaxed)) { return Ok(()); }
-    let better = |a: &Candidate, b: &Candidate| score(a, &o.objective) < score(b, &o.objective);
     let (cr, gu, rt) = (o.c_rates[out.best.crate_idx], out.best.s.gen_units, out.best.rating());
     let mut dpv = if pvs.len() > 1 { (pvs[1] - pvs[0]) / 2.0 } else { 0.0 };
     let mut dbe = if bes.len() > 1 { (bes[1] - bes[0]) / 2.0 } else { 0.0 };
@@ -154,7 +157,7 @@ fn search_grid(cx: &Ctx, detail: bool, out: &mut SearchOut) -> Result<(), Error>
         for s in &trial {
             let c = &memo[&key(s)];
             if detail { out.refined.push(c.clone()); }
-            if better(c, &cur) { cur = c.clone(); improved = true; }
+            if better(c, &cur, &o.objective) { cur = c.clone(); improved = true; }
         }
         if !improved { dpv /= 2.0; dbe /= 2.0; }
         iter += 1;

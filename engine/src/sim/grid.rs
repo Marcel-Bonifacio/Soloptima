@@ -31,16 +31,21 @@ impl GensetCost {
     /// Of genset group `g` (the first of the merit order) in project year `year` (fuel and O&M escalated, the carbon price
     /// on the fuel's CO2 and the pollutant prices on its other emissions)
     pub fn of_year(ec: &EconParams, g: &UnitGroup, year: i32) -> GensetCost {
-        let y = f64::from(year - 1);
-        let mut per_l = ec.fuel_price * (1.0 + ec.fuel_escalation).powf(y) + ec.co2_kg_per_l * ec.carbon_price_t / 1000.0;
-        // the pollutant prices on the fuel's NOx, SOx, PM2.5 and CO, as the carbon price (only when set)
-        let pollut = (ec.nox_g_per_l * ec.nox_price_kg + ec.sox_g_per_l * ec.sox_price_kg + ec.pm25_g_per_l * ec.pm25_price_kg
-            + ec.co_g_per_l * ec.co_price_kg) / 1000.0;
-        if pollut > 0.0 { per_l += pollut; }
-        GensetCost { fuel: g.fuel.clone(), per_l, om_kwh: g.om_kwh * (1.0 + ec.om_escalation).powf(y) }
+        GensetCost { fuel: g.fuel.clone(), per_l: fuel_cost_l(ec, year), om_kwh: g.om_kwh * (1.0 + ec.om_escalation).powf(f64::from(year - 1)) }
     }
     /// per kWh at loading `lf` (share of the online rating)
     pub fn kwh(&self, lf: f64) -> f64 { self.fuel.at(lf) / lf * self.per_l + self.om_kwh }
+}
+
+/// The cost of a litre of fuel in project year `year`: its price escalated, the carbon price on its CO2 and the pollutant
+/// prices on its other emissions
+pub fn fuel_cost_l(ec: &EconParams, year: i32) -> f64 {
+    let mut per_l = ec.fuel_price * (1.0 + ec.fuel_escalation).powf(f64::from(year - 1)) + ec.co2_kg_per_l * ec.carbon_price_t / 1000.0;
+    // the pollutant prices on the fuel's NOx, SOx, PM2.5 and CO, as the carbon price (only when set)
+    let pollut = (ec.nox_g_per_l * ec.nox_price_kg + ec.sox_g_per_l * ec.sox_price_kg + ec.pm25_g_per_l * ec.pm25_price_kg
+        + ec.co_g_per_l * ec.co_price_kg) / 1000.0;
+    if pollut > 0.0 { per_l += pollut; }
+    per_l
 }
 
 /// Loading of the units a genset need of `kw` would commit (units of `unit_kw`, at least `min_load`); 75 % without a need
@@ -71,17 +76,19 @@ pub struct GridYear {
 impl GridYear {
     /// Hour `t` (taken in this year, so a plan past the year end wraps); `planned`: as the EMS knows it ahead. The grid is
     /// cheap when its price is below genset energy at 75 % loading.
-    pub fn hour(&self, t: usize, planned: bool) -> GridHour { self.hour_at(t, planned, 0.75) }
+    pub fn hour(&self, t: usize, planned: bool) -> GridHour { self.hour_at(t, planned, (0.75, 1.0)) }
 
-    /// `hour` with genset energy valued at loading `lf`, the loading the units would run at in that hour (`loading`)
-    pub fn hour_at(&self, t: usize, planned: bool, lf: f64) -> GridHour {
+    /// `hour` with genset energy valued at loading `lf`, the loading the units would run at in that hour, and `per` kWh of
+    /// genset output for each kWh the grid would supply instead (`Fleet::cost_point`): a small need still runs the units at
+    /// their minimum, so the grid is set against the fuel of that whole output
+    pub fn hour_at(&self, t: usize, planned: bool, (lf, per): (f64, f64)) -> GridHour {
         let t = t % HOURS;
         let up = if planned { self.planned_up[t] } else { self.up[t] };
         if !up { return GridHour::default(); }
         let price = self.price0[t] * self.esc + self.carbon_kwh;
         // no export at a negative price: the surplus is curtailed, which costs nothing
         let exp = if self.exp_price0 < 0.0 { 0.0 } else { self.exp };
-        GridHour { up, cheap: price < self.genset.kwh(lf), imp: self.imp, exp, price, exp_price: self.exp_price0 * self.esc }
+        GridHour { up, cheap: price < self.genset.kwh(lf) * per, imp: self.imp, exp, price, exp_price: self.exp_price0 * self.esc }
     }
 
     pub fn outages(&self) -> f64 { (0..HOURS).filter(|&t| !self.up[t] && (t == 0 || self.up[t - 1])).count() as f64 }
@@ -125,8 +132,8 @@ impl Rng {
     pub(super) fn exp(&mut self, mean: f64) -> f64 { -mean * (1.0 - self.next()).ln() }
 }
 
-/// Random outages of one year: up-times between outages and outage lengths are exponential, with means that give
-/// `outages_per_year` outages of `outage_hours` on average (each at least one hour). Each year has its own draw.
+/// Random outages of one year: up-times between outages are exponential and outage lengths geometric in whole hours (at least
+/// one), with means that give `outages_per_year` outages of `outage_hours` on average. Each year has its own draw.
 fn random_outages(g: &GridParams, year: i32, up: &mut [bool]) {
     let n = g.outages_per_year;
     if n <= 0.0 { return; }
@@ -136,7 +143,9 @@ fn random_outages(g: &GridParams, year: i32, up: &mut [bool]) {
     let mut t = rng.exp(gap);
     while t < HOURS as f64 {
         let s = t as usize;
-        let d = rng.exp(dur).round().max(1.0) as usize;
+        // The whole-hour form of the exponential, so the mean stays dur: a rounded exponential held to at least 1 h averages
+        // more (35 % more at 1 h)
+        let d = 1 + rng.exp(-1.0 / (1.0 - 1.0 / dur).ln()).floor() as usize;
         for x in up.iter_mut().skip(s).take(d) { *x = false; }
         t = (s + d) as f64 + rng.exp(gap);
     }
@@ -191,7 +200,11 @@ mod tests {
         let mut g = grid();
         g.import_price = 0.29;   // between the cost at 75 % (0.254 L/kWh) and at 30 % loading (0.297)
         let y = grid_year(&g, 1, 0.0, c, None);
-        assert!(!y.hour(0, false).cheap && y.hour_at(0, false, 0.3).cheap);
+        assert!(!y.hour(0, false).cheap && y.hour_at(0, false, (0.3, 1.0)).cheap);
+        // dearer than genset energy at 30 %, but cheaper than the fuel of units held at their minimum by a need a third of it
+        g.import_price = 0.5;
+        let y = grid_year(&g, 1, 0.0, y.genset.clone(), None);
+        assert!(!y.hour_at(0, false, (0.3, 1.0)).cheap && y.hour_at(0, false, (0.3, 3.0)).cheap);
     }
 
     #[test]
@@ -231,6 +244,12 @@ mod tests {
         for yr in 1..=200 { let y = grid_year(&g, yr, 0.0, flat(0.3), None); n += y.outages(); h += y.up.iter().filter(|u| !**u).count() as f64; }
         assert!((n / 200.0 - 20.0).abs() < 1.5, "mean outages {}", n / 200.0);
         assert!((h / n - 6.0).abs() < 0.8, "mean length {}", h / n);
+        // short outages keep their mean too (a 1 h floor on a rounded draw made 1.5 h about 1.76 h)
+        g.outages_per_year = 40.0;
+        g.outage_hours = 1.5;
+        let (mut n, mut h) = (0.0, 0.0);
+        for yr in 1..=200 { let y = grid_year(&g, yr, 0.0, flat(0.3), None); n += y.outages(); h += y.up.iter().filter(|u| !**u).count() as f64; }
+        assert!((h / n - 1.5).abs() < 0.05, "mean length {}", h / n);
     }
 
     #[test]

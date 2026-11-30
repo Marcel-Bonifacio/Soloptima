@@ -150,13 +150,15 @@ impl Fleet {
         self.online(u).iter().zip(&self.groups).map(|(&n, g)| f64::from(n) * g.unit_kw * g.fuel.at(lf)).sum()
     }
 
-    /// Loading the units run at when they cover `kw` (at least their minimum loading); 75 % without a need
-    pub fn loading(&self, kw: f64) -> f64 {
-        if kw <= 1e-6 || self.units <= 0 { return 0.75; }
+    /// Loading the units run at when they cover `kw` (at least their minimum loading; 75 % without a need), and their output
+    /// per kWh of the need: above 1 when the need is below the units' minimum output, the rest going to the battery or dumped
+    pub fn cost_point(&self, kw: f64) -> (f64, f64) {
+        if kw <= 1e-6 || self.units <= 0 { return (0.75, 1.0); }
         let u = mx(1, mn(self.units_for(kw), self.units));
         let cap = self.cap(u);
-        if cap <= 0.0 { return 0.75; }
-        (kw / cap).clamp((self.gmin(u) / cap).max(0.01), 1.0)
+        if cap <= 0.0 { return (0.75, 1.0); }
+        let lf = (kw / cap).clamp((self.gmin(u) / cap).max(0.01), 1.0);
+        (lf, mx(1.0, lf * cap / kw))
     }
 
     /// Fleet rating (kW)
@@ -164,19 +166,23 @@ impl Fleet {
 
     /// Forced outages of one project year at `k` steps per hour: each unit fails at random (`rate` per year, exponential
     /// time to failure counted in calendar time) and is repaired after an exponential time of mean `repair_h`. Returns the
-    /// units available of each group (merit order) in every step, as one table (step x group), the number of outages and the
-    /// unit-hours out. Each unit and year has its own draw from `seed`.
-    pub fn outages(&self, rate: f64, repair_h: f64, seed: i64, year: i32, k: usize) -> (Vec<i32>, f64, f64) {
+    /// units available of each group (merit order) in every step, as one table (step x group), the number of outages, the
+    /// unit-hours out and the steps each unit is out. Each unit and year has its own draw from `seed`.
+    pub fn outages(&self, rate: f64, repair_h: f64, seed: i64, year: i32, k: usize) -> (Vec<i32>, f64, f64, UnitSteps) {
         let (ng, n) = (self.groups.len(), HOURS * k);
         let mut avail: Vec<i32> = (0..n).flat_map(|_| self.groups.iter().map(|g| g.units.max(0))).collect();
         let (mut count, mut down_h) = (0.0, 0.0);
+        let mut steps: UnitSteps = self.groups.iter().map(|g| vec![Vec::new(); g.units.max(0) as usize]).collect();
         for (g, gr) in self.groups.iter().enumerate() {
             let seed_of = |unit: i32| unit_seed(seed, year, (gr.index as u64) << 20, unit);
-            let (c, h) = draw_outages(gr.units, rate, repair_h, k, seed_of, |a, b| for st in a..b { avail[st * ng + g] -= 1; });
+            let (c, h) = draw_outages(gr.units, rate, repair_h, k, seed_of, |u, a, b| {
+                for st in a..b { avail[st * ng + g] -= 1; }
+                steps[g][u as usize].push((a, b));
+            });
             count += c;
             down_h += h;
         }
-        (avail, count, down_h)
+        (avail, count, down_h, steps)
     }
 
     /// Rating of the largest of u units online
@@ -184,6 +190,53 @@ impl Fleet {
         if u <= 0 { return 0.0; }
         if !self.mixed { return self.groups[0].unit_kw; }
         self.online(u).iter().zip(&self.groups).filter(|(n, _)| **n > 0).map(|(_, g)| g.unit_kw).fold(0.0, f64::max)
+    }
+}
+
+/// The steps each unit is out in one year, by group (merit order) and unit: the first and end step of each outage, in order
+pub type UnitSteps = Vec<Vec<Vec<(usize, usize)>>>;
+
+/// Which units of each group run, so that starts are counted by unit under forced outages: a running unit that trips and the
+/// unit standing by that replaces it make a start, though as many units are online as before
+#[derive(Debug, Clone)]
+pub struct UnitRun {
+    run: Vec<Vec<bool>>,
+    /// each unit's next outage in the year's list
+    next: Vec<Vec<usize>>,
+}
+
+impl UnitRun {
+    /// All units of `f` standing by
+    pub fn new(f: &Fleet) -> UnitRun {
+        let run: Vec<Vec<bool>> = f.groups.iter().map(|g| vec![false; g.units.max(0) as usize]).collect();
+        UnitRun { next: run.iter().map(|r| vec![0; r.len()]).collect(), run }
+    }
+
+    /// A new year of outages: each unit's from its first
+    pub fn new_year(&mut self) { for n in &mut self.next { n.fill(0); } }
+
+    /// Step `ts` of the year with outages `down` and `on[g]` units of each group online: a unit that is out stops, then each
+    /// group stops its extra units or starts units standing by. Adds the starts of each group to `starts`.
+    pub fn step(&mut self, down: &UnitSteps, ts: usize, on: &[i32], starts: &mut [f64]) {
+        for (g, run) in self.run.iter_mut().enumerate() {
+            let next = &mut self.next[g];
+            let mut out = |i: usize| {
+                let o = &down[g][i];
+                while next[i] < o.len() && o[next[i]].1 <= ts { next[i] += 1; }
+                next[i] < o.len() && o[next[i]].0 <= ts
+            };
+            let mut n = 0;
+            for i in 0..run.len() {
+                if run[i] && out(i) { run[i] = false; }
+                if run[i] { n += 1; }
+            }
+            let want = on.get(g).copied().unwrap_or(0).max(0) as usize;
+            for i in (0..run.len()).rev() { if n <= want { break; } if run[i] { run[i] = false; n -= 1; } }
+            for i in 0..run.len() {
+                if n >= want { break; }
+                if !run[i] && !out(i) { run[i] = true; n += 1; starts[g] += 1.0; }
+            }
+        }
     }
 }
 
@@ -195,21 +248,26 @@ pub fn unit_seed(seed: i64, year: i32, kind: u64, unit: i32) -> u64 {
 
 /// Random failures of `units` alike over one year at `k` steps per hour: each unit fails after an exponential time of mean
 /// 8760 / `rate` hours (calendar time, so a unit standing idle fails too) and is repaired after an exponential time of mean
-/// `repair_h`. Calls `down(first, end)` with the steps of each outage; returns the outages and the unit-hours out.
-pub fn draw_outages(units: i32, rate: f64, repair_h: f64, k: usize, seed_of: impl Fn(i32) -> u64, mut down: impl FnMut(usize, usize)) -> (f64, f64) {
+/// `repair_h`. Calls `down(unit, first, end)` with the steps of each outage; returns the outages and the unit-hours out.
+pub fn draw_outages(units: i32, rate: f64, repair_h: f64, k: usize, seed_of: impl Fn(i32) -> u64, mut down: impl FnMut(i32, usize, usize)) -> (f64, f64) {
     let n = HOURS * k;
     let (mut count, mut down_h) = (0.0, 0.0);
     if rate <= 0.0 { return (count, down_h); }
     let up_mean = HOURS as f64 / rate;
     for unit in 0..units.max(0) {
         let mut rng = Rng(seed_of(unit).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        let mut t = rng.exp(up_mean);
+        let (mut t, mut end) = (rng.exp(up_mean), 0);
         while t < HOURS as f64 {
             let d = rng.exp(repair_h);
-            let (a, b) = ((t * k as f64) as usize, (((t + d) * k as f64).ceil() as usize).min(n));
-            down(a, b);
-            count += 1.0;
-            down_h += (b - a) as f64 / k as f64;
+            // Both ends to the nearest step, so an outage lasts as drawn on average; at least one step, and not into the last
+            // outage of the same unit (a failure within a step of its repair)
+            let a = ((t * k as f64).round() as usize).max(end);
+            if a < n {
+                end = (((t + d) * k as f64).round() as usize).clamp(a + 1, n);
+                down(unit, a, end);
+                count += 1.0;
+                down_h += (end - a) as f64 / k as f64;
+            }
             t += d + rng.exp(up_mean);
         }
     }
@@ -221,7 +279,7 @@ pub fn draw_outages(units: i32, rate: f64, repair_h: f64, k: usize, seed_of: imp
 pub fn share_up(units: i32, rate: f64, repair_h: f64, seed: i64, year: i32, kind: u64, k: usize) -> (Vec<f32>, f64, f64) {
     let n = HOURS * k;
     let mut out = vec![0u32; n];
-    let (c, h) = draw_outages(units, rate, repair_h, k, |u| unit_seed(seed, year, kind, u), |a, b| for d in &mut out[a..b] { *d += 1; });
+    let (c, h) = draw_outages(units, rate, repair_h, k, |u| unit_seed(seed, year, kind, u), |_, a, b| for d in &mut out[a..b] { *d += 1; });
     let u = units.max(1) as f32;
     (out.into_iter().map(|d| (1.0 - d as f32 / u).max(0.0)).collect(), c, h)
 }
@@ -272,6 +330,9 @@ mod tests {
         assert_eq!(f.cap(2), 2.0 * 1000.0);
         assert_eq!(f.gmin(2), 2.0 * 1000.0 * 0.3);
         assert_eq!(f.fuel_lh(2, 1500.0), 2.0 * 1000.0 * FuelTable::new(&dg).unwrap().at(0.75));
+        // a need of 150 kW runs a unit at its 300 kW minimum: 2 kWh of output for each kWh of the need
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12;
+        assert!(near(f.cost_point(150.0), (0.3, 2.0)) && near(f.cost_point(1500.0), (0.75, 1.0)) && near(f.cost_point(0.0), (0.75, 1.0)));
     }
 
     // the draw of random outages: in service or not with one unit, the long-run share out the unavailability of an alternating
@@ -296,5 +357,32 @@ mod tests {
         let (c, _, _) = share_up(10, rate, repair, 3, 2, 0xA1 << 48, 1);
         assert!(a != b && a != c && a.iter().all(|&u| (0.0..=1.0).contains(&u) && (u * 10.0 - (u * 10.0).round()).abs() < 1e-5));
         assert!(share_up(10, 0.0, repair, 3, 1, 0, 1).0.iter().all(|&u| u == 1.0), "no rate, no outages");
+    }
+
+    // outages rounded to the nearest step last about as drawn: 4 h repairs in hourly steps average 4.1 h (the one-step least
+    // adds a little), not the 5 h of rounding both ends outward
+    #[test]
+    fn outages_keep_their_mean_length() {
+        for k in [1, 4] {
+            let (mut h, mut n) = (0.0, 0.0);
+            for year in 1..=1000 { let (_, c, d) = share_up(1, 20.0, 4.0, 7, year, 0xA1 << 48, k); h += d; n += c; }
+            assert!((h / n - 4.0).abs() < 0.2, "{k} steps an hour: mean outage {} h", h / n);
+        }
+    }
+
+    // a unit that trips while running is replaced by one standing by: a start, though as many units run as before
+    #[test]
+    fn a_unit_replacing_one_that_tripped_starts() {
+        let (mut dg, ec) = mixed();
+        dg.more_groups.clear();
+        dg.units = 3;
+        let f = Fleet::new(&dg, &ec).unwrap();
+        let down: UnitSteps = vec![vec![vec![], vec![(2, 4)], vec![]]];
+        let (mut r, mut s) = (UnitRun::new(&f), [0.0]);
+        for (ts, on) in [2, 2, 2, 2, 2].into_iter().enumerate() { r.step(&down, ts, &[on], &mut s); }
+        assert_eq!(s[0], 3.0, "two starts, then the third unit for the one out in steps 2 and 3");
+        r.new_year();
+        r.step(&down, 0, &[3], &mut s);
+        assert_eq!(s[0], 4.0, "the unit back from repair starts");
     }
 }
