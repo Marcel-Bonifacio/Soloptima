@@ -4,7 +4,7 @@
 use super::debt::{self, Period};
 use super::params::clamp;
 use super::{flip, fx, irr, npv, payback, FinSim, FinanceParams};
-use crate::model::{pv_degradation_factor, Project};
+use crate::model::{pv_degradation_factor, pv_year, Project};
 
 #[derive(Default)]
 pub struct Out {
@@ -144,7 +144,7 @@ pub fn compute(p: &Project, f: &FinanceParams, h: &FinSim, b: &FinSim, scale: f6
         let ti = t as i32;
         let esc = (1.0 + p.econ.om_escalation).powf(f64::from(ti - 1));
         o.energy[t] = y.served_site * y.re_fraction;   // renewable kWh delivered to the site load
-        o.ace[t] = f.ace_factor * e1 * pv_degradation_factor(&p.pv, ti);
+        o.ace[t] = f.ace_factor * e1 * pv_degradation_factor(&p.pv, pv_year(p.econ.pv_life, ti));
         o.host_base[t] = by.c_fuel + by.c_om_dg + by.c_carbon;   // diesel-only running cost
         let host_run = y.c_fuel + y.c_om_dg + y.c_carbon;   // diesel cost that remains with the hybrid
         if host {
@@ -194,8 +194,10 @@ pub fn compute(p: &Project, f: &FinanceParams, h: &FinSim, b: &FinSim, scale: f6
     }
     // terminal value: linear remaining life of the new assets, or zero for a transfer at the end of the term
     if f.terminal != "transfer" {
+        // of the PV in service: the original one, or the last replacement (sim/econ.rs replaces it every whole pv_life years)
         let life = max(1.0, p.econ.pv_life);
-        o.terminal = hard * (1.0 - bess_share) * max0((life - t_end as f64) / life);
+        let used = t_end as f64 % life;
+        o.terminal = if used > 0.0 { hard * (1.0 - bess_share) * (life - used) / life } else { 0.0 };
         if t_end == n_years { o.terminal = max(o.terminal, -h.years[t_end - 1].c_salvage); }
     }
 

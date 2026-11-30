@@ -6,7 +6,7 @@ use super::planner::{fr_fits, fr_headroom};
 use super::{aux_kw, clamp, econ, grid_year, mn, mx, Extras, GensetCost, plan_input, Fleet, Forecast, FuelTable, GridHour, GroupYear, Hourly, Planner, SimInput, SimResult, Sizing, YearResult};
 use crate::forecast::Forecaster;
 use crate::pv::{local_shift, put_local};
-use crate::{pv_degradation_factor, DieselParams, Error, Project, HOURS};
+use crate::{pv_degradation_factor, pv_year, DieselParams, Error, Project, HOURS};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
@@ -255,7 +255,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         if let Some(f) = &flex { y.dl_demand = f.d.kwh_day * (HOURS / 24) as f64; }
         if mixed { y.groups = fleet.groups.iter().map(|g| GroupYear { index: g.index, ..Default::default() }).collect(); }
         let load_scale = (1.0 + p.sim.load_growth).powf(f64::from(yr - 1));
-        let pv_f = pv_degradation_factor(&p.pv, yr);
+        let pv_f = pv_degradation_factor(&p.pv, pv_year(p.econ.pv_life, yr));   // new modules after each replacement (econ.rs)
         let pv_scale = s.pv_kwp * pv_f;
         let unclip = pv_f < 1.0 && !clip_st.is_empty();
         let enom = if has_bess { s.bess_kwh * soh } else { 0.0 };

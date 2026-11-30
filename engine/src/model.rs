@@ -172,6 +172,9 @@ impl Default for PVParams {
 pub fn pv_degradation_factor(pv: &PVParams, y: i32) -> f64 {
     if pv.degradation_model == "linear" { let x = 1.0 - pv.degradation * f64::from(y - 1); if 0.0 < x { x } else { 0.0 } } else { (1.0 - pv.degradation).powf(f64::from(y - 1)) }
 }
+/// The year of life of the PV in service in project year `y`: the PV is replaced every whole `pv_life` years (sim/econ.rs), and
+/// the new modules start again at year 1
+pub fn pv_year(pv_life: f64, y: i32) -> i32 { if pv_life >= 1.0 { (y - 1) % (pv_life as i32) + 1 } else { y } }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BessParams {

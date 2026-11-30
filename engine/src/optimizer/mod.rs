@@ -304,6 +304,9 @@ fn map_on(o: &OptSettings) -> bool { !o.map_x.is_empty() && !o.map_y.is_empty() 
 fn inputs(p: &Project, o: &OptSettings) -> Result<Inputs, Error> {
     // Turbines (and the EMS's wind forecast) need the output per turbine
     let needs_wind = p.dg.strategy == "predictive" || p.wind.units > 0 || o.wind_max > 0;
+    // a search over turbine counts builds turbines the project may not have: their inputs are checked here (validate_project
+    // checks them only with turbines)
+    if o.wind_max > 0 { crate::validate::validate_wind(&p.wind)?; }
     let prof = compute_pv_profile(p)?;
     Ok(Inputs {
         pv: prof.ac_per_kwp,

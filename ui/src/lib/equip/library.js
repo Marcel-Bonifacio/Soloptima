@@ -199,7 +199,9 @@ export function applyToModel(P) {
   }
   if (inv) {
     P.pv.inverter_eff = inv.eff_euro / 100;
-    if (inv.eff_max > inv.eff_euro) P.pv.inverter_eff_max = inv.eff_max / 100;   // the part-load curve between the two
+    // the part-load curve between the two; a datasheet's 100 % peak (no loss at all, which the curve cannot fit and the engine
+    // refuses) is taken as 99.9 %
+    if (inv.eff_max > inv.eff_euro) P.pv.inverter_eff_max = Math.min(inv.eff_max, 99.9) / 100;
     msg.push('inverter efficiency');
   }
   if (bat) {

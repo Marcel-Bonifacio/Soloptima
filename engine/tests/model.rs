@@ -205,7 +205,11 @@ fn pcs_no_load_loss_and_load_growth_and_genset_rating_limits() {
 
 #[test]
 fn wind_turbine_losses_rating_and_heights() {
-    let bad = |f: &dyn Fn(&mut Project)| { let mut p = base(); f(&mut p); !valid(&p) };
+    let bad = |f: &dyn Fn(&mut Project)| { let mut p = base(); p.wind.units = 2; f(&mut p); !valid(&p) };
+    // without turbines nothing reads them, so a project keeps whatever it holds there
+    let mut none = base();
+    (none.wind.units, none.wind.losses, none.wind.ref_height) = (0, 8.0, 0.0);
+    assert!(valid(&none), "no turbines, any wind values");
     // losses typed as a percent would give negative wind power
     assert!(bad(&|x| x.wind.losses = 8.0) && bad(&|x| x.wind.losses = -0.1) && bad(&|x| x.wind.availability = 1.2)
         && bad(&|x| x.wind.availability = f64::NAN) && !bad(&|x| x.wind.availability = 0.0));

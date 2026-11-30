@@ -1,7 +1,7 @@
 //! The checks of src/model.cpp: `validate_project` refuses the same projects with the same messages as the C++ engine.
 use crate::json::Error;
 use crate::layout::{layout_used, validate_layout};
-use crate::model::{Project, HOURS};
+use crate::model::{Project, WindParams, HOURS};
 
 pub(crate) fn need(ok: bool, msg: &str) -> Result<(), Error> {
     if ok { Ok(()) } else { Err(Error(msg.to_string())) }
@@ -158,11 +158,7 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(w.units >= 0, "Number of wind turbines must be non-negative.")?;
     need(w.v_in < w.v_rated && w.v_rated < w.v_out, "Wind turbine speeds must satisfy cut-in < rated < cut-out.")?;
     need(w.speed_scale > 0.0 && w.speed_scale <= 2.0, "The wind speed scale must be above 0 and at most 2.")?;
-    need(w.rated_kw > 0.0 && w.rated_kw <= 1e5, "Wind turbine rating must be above 0 kW and at most 100 000 kW.")?;
-    need((0.0..1.0).contains(&w.losses) && (0.0..=1.0).contains(&w.availability),
-         "Wind turbine losses must be at least 0 % and below 100 %, and their availability 0-100 %.")?;
-    need(w.hub_height > 0.0 && w.hub_height <= 300.0 && w.ref_height > 0.0 && w.ref_height <= 300.0,
-         "Wind hub and measurement heights must be above 0 m and at most 300 m.")?;
+    if w.units > 0 { validate_wind(w)?; }
     need(b.self_discharge >= 0.0 && b.self_discharge < 0.1, "Battery self-discharge must be 0-10 % per hour.")?;
     need(outage_ok(b.pcs_unit_kw, b.pcs_outage_rate, b.pcs_repair_h),
          "PCS outages need a PCS unit of 1 to 100 000 kW, 0 to 100 failures a year and a repair time of 0.25 to 8760 h.")?;
@@ -182,6 +178,16 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(a.bess_kw_per_mwh >= 0.0 && a.bess_temp_coeff >= 0.0 && a.plant_kw >= 0.0 && a.trafo_noload_kw >= 0.0 && a.bess_trafo_noload_kw >= 0.0
              && a.pcs_kw_per_mw >= 0.0 && a.ref_c.is_finite(),
          "Auxiliary loads and the temperature coefficient must be non-negative.")
+}
+
+/// The turbines' rating, losses and heights: checked when turbines are built, or searched by the optimiser (its inputs). A
+/// project without them may hold any values there, which nothing reads.
+pub fn validate_wind(w: &WindParams) -> Result<(), Error> {
+    need(w.rated_kw > 0.0 && w.rated_kw <= 1e5, "Wind turbine rating must be above 0 kW and at most 100 000 kW.")?;
+    need((0.0..1.0).contains(&w.losses) && (0.0..=1.0).contains(&w.availability),
+         "Wind turbine losses must be at least 0 % and below 100 %, and their availability 0-100 %.")?;
+    need(w.hub_height > 0.0 && w.hub_height <= 300.0 && w.ref_height > 0.0 && w.ref_height <= 300.0,
+         "Wind hub and measurement heights must be above 0 m and at most 300 m.")
 }
 
 /// Run hours between genset overhauls or to replacement: 0 (none) or 100 h to 1 000 000 h
