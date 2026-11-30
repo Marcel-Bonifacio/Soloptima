@@ -1,6 +1,6 @@
 //! One search over the sizes of one project: the baseline, then the grid with pattern search or a metaheuristic (meta.rs).
 //! Candidates are simulated in parallel; each result goes to the slot of its index, so the order never depends on threads.
-use super::eval::{evaluate, linspace, score, Candidate, Ctx};
+use super::eval::{better, evaluate, linspace, Candidate, Ctx};
 use super::{gen_counts, meta, rated, rating_idx, OptSettings, Progress};
 use crate::forecast::Forecaster;
 use crate::json::{Error, Value};
@@ -61,7 +61,7 @@ pub(crate) fn par_eval(cx: &Ctx, sizes: &[Pick], on_cancel: Option<fn(&Pick) -> 
 
 pub(crate) fn keep_best(v: &[Candidate], obj: &str, best: &mut Candidate, found: &mut bool) {
     for c in v {
-        if c.feasible && (!*found || score(c, obj) < score(best, obj)) { *best = c.clone(); *found = true; }
+        if c.feasible && (!*found || better(c, best, obj)) { *best = c.clone(); *found = true; }
     }
 }
 
@@ -125,7 +125,6 @@ fn search_grid(cx: &Ctx, detail: bool, out: &mut SearchOut) -> Result<(), Error>
     keep_best(&out.grid, &o.objective, &mut out.best, &mut out.found);
 
     if !(o.refine && out.found && !prog.cancel.load(Relaxed)) { return Ok(()); }
-    let better = |a: &Candidate, b: &Candidate| score(a, &o.objective) < score(b, &o.objective);
     let (cr, gu, rt) = (o.c_rates[out.best.crate_idx], out.best.s.gen_units, out.best.rating());
     let mut dpv = if pvs.len() > 1 { (pvs[1] - pvs[0]) / 2.0 } else { 0.0 };
     let mut dbe = if bes.len() > 1 { (bes[1] - bes[0]) / 2.0 } else { 0.0 };
@@ -158,7 +157,7 @@ fn search_grid(cx: &Ctx, detail: bool, out: &mut SearchOut) -> Result<(), Error>
         for s in &trial {
             let c = &memo[&key(s)];
             if detail { out.refined.push(c.clone()); }
-            if better(c, &cur) { cur = c.clone(); improved = true; }
+            if better(c, &cur, &o.objective) { cur = c.clone(); improved = true; }
         }
         if !improved { dpv /= 2.0; dbe /= 2.0; }
         iter += 1;

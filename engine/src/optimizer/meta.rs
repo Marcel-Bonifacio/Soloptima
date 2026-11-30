@@ -4,7 +4,7 @@
 //! (cxxsort.rs). Optionally several independent runs, each with its own seed, with statistics over the runs; and for MOPSO
 //! the quality of the front (spacing, hypervolume) and the cheapest front design at fixed LPSP targets.
 use super::cxxsort;
-use super::eval::{cand_json, score, size_key, Candidate, Ctx, SizeKey};
+use super::eval::{better, cand_json, score, size_key, Candidate, Ctx, SizeKey};
 use super::search::{keep_best, par_eval, Pick, SearchOut};
 use super::OptSettings;
 use crate::forecast::rng::Mt19937;
@@ -41,7 +41,9 @@ impl Space {
         let crmax = o.c_rates.iter().copied().fold(o.c_rates[0], |a, b| if a < b { b } else { a });
         sp.cr_fixed = crmin;
         if crmax > crmin { sp.cr_dim = Some(sp.push_dim(crmin, crmax)); }
+        // a range of turbine counts, a count set as both ends, else the project's
         if o.wind_max > o.wind_min { sp.wind_dim = Some(sp.push_dim(f64::from(o.wind_min), f64::from(o.wind_max) + 0.4999)); }
+        else if o.wind_min > 0 { sp.wind_dim = Some(sp.push_dim(f64::from(o.wind_min), f64::from(o.wind_min))); }
         else if units > 0 { sp.wind_dim = Some(sp.push_dim(f64::from(units), f64::from(units))); }
         if o.size_gensets && o.gen_units_max > o.gen_units_min {
             sp.gen_dim = Some(sp.push_dim(f64::from(o.gen_units_min), f64::from(o.gen_units_max) + 0.4999));
@@ -82,17 +84,29 @@ struct Evaluator<'a, 'b> {
     sp: &'a Space,
     cache: HashMap<SizeKey, Candidate>,
     all: Vec<Candidate>,
-    /// scale for the infeasibility penalty
+    /// scale for the infeasibility penalty, and the diesel-only NPC that scales the cost tie-break of objective re
     refv: f64,
-    /// positions evaluated in the current run, and the best feasible design it has seen
+    npc_ref: f64,
+    /// positions evaluated in the current run, the best feasible design it has seen and the highest fitness of a feasible one
     evals: usize,
     run_best: Option<Candidate>,
+    worst: f64,
+}
+
+/// Single-objective fitness (constraint handling missing from the papers): feasible points keep their objective, infeasible
+/// points score pen * (1 + 10 * violation). For objective re the cost breaks ties, as NPC / `npc_ref` x 1e-9 so that it stays
+/// far below a step in renewable fraction in any currency.
+fn fitness(c: &Candidate, obj: &str, npc_ref: f64, pen: f64) -> f64 {
+    if c.viol > 0.0 { return pen * (1.0 + 10.0 * c.viol); }
+    let s = score(c, obj);
+    if obj == "re" { s + 1e-9 * c.npc / npc_ref } else { s }
 }
 
 impl Evaluator<'_, '_> {
     fn run(&mut self, x: &[Vec<f64>]) -> Result<Vec<Candidate>, Error> {
+        let o = self.cx.o;
         let sz: Vec<Pick> = x.iter().map(|v| self.sp.decode(v)).collect();
-        let keys: Vec<SizeKey> = sz.iter().map(|s| size_key(&s.0, s.1)).collect();
+        let keys: Vec<SizeKey> = sz.iter().map(|s| size_key(o, &s.0, s.1)).collect();
         let mut todo = Vec::new();   // first occurrence of each size not simulated yet
         for (k, key) in keys.iter().enumerate() {
             if !self.cache.contains_key(key) { self.cache.insert(*key, Candidate::default()); todo.push(sz[k]); }
@@ -100,21 +114,20 @@ impl Evaluator<'_, '_> {
         self.cx.prog.total.fetch_add(x.len() as i64, Relaxed);
         let res = par_eval(self.cx, &todo, Some(|s| Candidate { s: s.0, viol: 1e9, ..Default::default() }))?;
         self.cx.prog.done.fetch_add((x.len() - todo.len()) as i64, Relaxed);
-        for (s, c) in todo.iter().zip(res) { self.cache.insert(size_key(&s.0, s.1), c.clone()); self.all.push(c); }
+        for (s, c) in todo.iter().zip(res) { self.cache.insert(size_key(o, &s.0, s.1), c.clone()); self.all.push(c); }
         let out: Vec<Candidate> = keys.iter().map(|k| self.cache[k].clone()).collect();
         self.evals += x.len();
-        let obj = &self.cx.o.objective;
-        for c in &out {
-            if c.feasible && self.run_best.as_ref().is_none_or(|b| score(c, obj) < score(b, obj)) { self.run_best = Some(c.clone()); }
+        for c in out.iter().filter(|c| c.feasible) {
+            if self.run_best.as_ref().is_none_or(|b| better(c, b, &o.objective)) { self.run_best = Some(c.clone()); }
+            self.worst = mx(self.worst, fitness(c, &o.objective, self.npc_ref, 0.0));
         }
         Ok(out)
     }
 
-    /// Single-objective fitness with a static penalty (constraint handling missing from the papers): feasible points keep their
-    /// objective, infeasible points score ref * (1 + 10 * violation), ref = |diesel-only NPC or LCOE| + 1 (1 for objective re).
-    fn fit(&self, c: &Candidate) -> f64 {
-        if c.viol <= 0.0 { score(c, &self.cx.o.objective) } else { self.refv * (1.0 + 10.0 * c.viol) }
-    }
+    /// The fitness at the penalty of the moment: infeasible points from ref = |diesel-only NPC or LCOE| + 1 (1 for objective
+    /// re), or the worst feasible fitness of the run if above it, so a feasible design always scores better than an infeasible
+    /// one (feasibility first). Callers compare fitness evaluated now, not kept from earlier, as the penalty only rises.
+    fn fit(&self, c: &Candidate) -> f64 { fitness(c, &self.cx.o.objective, self.npc_ref, mx(self.refv, self.worst)) }
 
     fn cancelled(&self) -> bool { self.cx.prog.cancel.load(Relaxed) }
 }
@@ -128,12 +141,12 @@ fn run_pso(ev: &mut Evaluator, sp: &Space, o: &OptSettings, out: &mut SearchOut,
         x.push(sp.rand_point(g));
         for (d, vd) in vi.iter_mut().enumerate() { *vd = (g.uniform() - 0.5) * 0.2 * sp.span(d); }
     }
-    let c = ev.run(&x)?;
+    // each particle's best design and the swarm's, compared at the penalty of the moment
+    let mut pbc = ev.run(&x)?;
     let mut pb = x.clone();
-    let mut pbf = vec![0.0; n];
     let mut gi = 0;
-    for i in 0..n { pbf[i] = ev.fit(&c[i]); if pbf[i] < pbf[gi] { gi = i; } }
-    let (mut gb, mut gbf) = (pb[gi].clone(), pbf[gi]);
+    for i in 1..n { if ev.fit(&pbc[i]) < ev.fit(&pbc[gi]) { gi = i; } }
+    let (mut gb, mut gbc) = (pb[gi].clone(), pbc[gi].clone());
     for t in 0..t_max {
         if ev.cancelled() { break; }
         let w = 0.9 - 0.5 * f64::from(t) / f64::from(t_max - 1).max(1.0);
@@ -149,10 +162,10 @@ fn run_pso(ev: &mut Evaluator, sp: &Space, o: &OptSettings, out: &mut SearchOut,
         let c = ev.run(&x)?;
         for i in 0..n {
             let f = ev.fit(&c[i]);
-            if f < pbf[i] { pbf[i] = f; pb[i] = x[i].clone(); }
-            if f < gbf { gbf = f; gb = x[i].clone(); }
+            if f < ev.fit(&pbc[i]) { pbc[i] = c[i].clone(); pb[i] = x[i].clone(); }
+            if f < ev.fit(&gbc) { gbc = c[i].clone(); gb = x[i].clone(); }
         }
-        out.history.push(gbf);
+        out.history.push(ev.fit(&gbc));
     }
     Ok(())
 }
@@ -166,18 +179,19 @@ fn run_pso(ev: &mut Evaluator, sp: &Space, o: &OptSettings, out: &mut SearchOut,
 fn run_hshoa(ev: &mut Evaluator, sp: &Space, o: &OptSettings, out: &mut SearchOut, g: &mut Mt19937) -> Result<(), Error> {
     let (n, t_max, dim) = (o.particles as usize, o.iterations, sp.lo.len());
     let mut x: Pop = (0..n).map(|_| sp.rand_point(g)).collect();
-    let c = ev.run(&x)?;
-    let mut f: Vec<f64> = c.iter().map(|c| ev.fit(c)).collect();
+    // each agent's design, its fitness taken afresh before each use (the penalty of infeasible points may have risen)
+    let mut cs = ev.run(&x)?;
+    let fits = |ev: &Evaluator, cs: &[Candidate]| -> Vec<f64> { cs.iter().map(|c| ev.fit(c)).collect() };
     let order = |f: &[f64]| { let mut idx: Vec<usize> = (0..n).collect(); cxxsort::sort(&mut idx, |&a, &b| f[a] < f[b]); idx };
-    let greedy = |ev: &mut Evaluator, y: &Pop, x: &mut Pop, f: &mut Vec<f64>| -> Result<(), Error> {
+    let greedy = |ev: &mut Evaluator, y: &Pop, x: &mut Pop, cs: &mut Vec<Candidate>| -> Result<(), Error> {
         let cy = ev.run(y)?;
-        for i in 0..n { let fi = ev.fit(&cy[i]); if fi < f[i] { f[i] = fi; x[i] = y[i].clone(); } }
+        for i in 0..n { if ev.fit(&cy[i]) < ev.fit(&cs[i]) { cs[i] = cy[i].clone(); x[i] = y[i].clone(); } }
         Ok(())
     };
     for t in 0..t_max {
         if ev.cancelled() { break; }
         // SHO
-        let idx = order(&f);
+        let idx = order(&fits(ev, &cs));
         let h = 5.0 - f64::from(t) * (5.0 / f64::from(t_max));
         let nc = ((n as f64 * (0.1 + 0.2 * g.uniform())).round() as i32).max(2) as usize;
         let mut y = x.clone();
@@ -195,8 +209,9 @@ fn run_hshoa(ev: &mut Evaluator, sp: &Space, o: &OptSettings, out: &mut SearchOu
             }
             sp.clampv(&mut y[i]);
         }
-        greedy(ev, &y, &mut x, &mut f)?;
+        greedy(ev, &y, &mut x, &mut cs)?;
         // QAO on the best three
+        let f = fits(ev, &cs);
         let idx = order(&f);
         let (q1, q2, q3) = (&x[idx[0]], &x[idx[1]], &x[idx[2]]);
         let (f1, f2, f3) = (f[idx[0]], f[idx[1]], f[idx[2]]);
@@ -207,11 +222,10 @@ fn run_hshoa(ev: &mut Evaluator, sp: &Space, o: &OptSettings, out: &mut SearchOu
         }).collect();
         sp.clampv(&mut q);
         let cq = ev.run(std::slice::from_ref(&q))?;
-        let fq = ev.fit(&cq[0]);
         let worst = idx[n - 1];
-        if fq < f[worst] { x[worst] = q; f[worst] = fq; }
+        if ev.fit(&cq[0]) < ev.fit(&cs[worst]) { x[worst] = q; cs[worst] = cq[0].clone(); }
         // GOA
-        let idx = order(&f);
+        let idx = order(&fits(ev, &cs));
         let c = 1.0 - f64::from(t) * (1.0 - 1e-5) / f64::from(t_max);
         let best = x[idx[0]].clone();
         let mut y = x.clone();
@@ -229,7 +243,8 @@ fn run_hshoa(ev: &mut Evaluator, sp: &Space, o: &OptSettings, out: &mut SearchOu
             for d in 0..dim { y[i][d] = c * s[d] + best[d]; }
             sp.clampv(&mut y[i]);
         }
-        greedy(ev, &y, &mut x, &mut f)?;
+        greedy(ev, &y, &mut x, &mut cs)?;
+        let f = fits(ev, &cs);
         out.history.push(f[1..].iter().fold(f[0], |a, &b| if b < a { b } else { a }));
     }
     Ok(())
@@ -351,7 +366,8 @@ pub(crate) fn search_meta(cx: &Ctx, out: &mut SearchOut) -> Result<(), Error> {
     let sp = Space::new(cx);
     let base = if o.objective == "lcoe" { cx.base.econ.lcoe } else { cx.base.econ.npc };
     let refv = if o.objective == "re" { 1.0 } else { base.abs() + 1.0 };
-    let mut ev = Evaluator { cx, sp: &sp, cache: HashMap::new(), all: Vec::new(), refv, evals: 0, run_best: None };
+    let npc_ref = mx(cx.base.econ.npc.abs(), 1.0);
+    let mut ev = Evaluator { cx, sp: &sp, cache: HashMap::new(), all: Vec::new(), refv, npc_ref, evals: 0, run_best: None, worst: f64::NEG_INFINITY };
     // the runs share the cache of simulated sizes, so a size met again is not simulated again; results do not depend on it
     let mut runs: Vec<Run> = Vec::new();
     for r in 0..o.repeat_runs.max(1) as usize {
@@ -359,7 +375,7 @@ pub(crate) fn search_meta(cx: &Ctx, out: &mut SearchOut) -> Result<(), Error> {
         let seed = run_seed(o.seed, r);
         let mut g = Mt19937::new(seed);
         let sims = ev.all.len();
-        (ev.evals, ev.run_best) = (0, None);
+        (ev.evals, ev.run_best, ev.worst) = (0, None, f64::NEG_INFINITY);
         let mut part = SearchOut::default();
         match o.algorithm.as_str() {
             "mopso" => run_mopso(&mut ev, &sp, o, &mut part, &mut g)?,
@@ -531,5 +547,39 @@ impl Norm {
         v.set("ref_cost", r1);
         v.set("ref_second", if mo_natural(o) { -r2 } else { r2 });
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Project;
+    use crate::optimizer::Progress;
+    use crate::sim::SimResult;
+
+    // Objective re with rupiah NPCs: the cost tie-break of a feasible design stays far below a step in renewable fraction and
+    // below the penalty of an infeasible one (1e-12 x 8e12 added 8 to the fitness, more than the penalty of 1)
+    #[test]
+    fn a_feasible_design_scores_better_than_an_infeasible_one_in_rupiah() {
+        let ok = |re: f64, npc: f64| Candidate { re, npc, feasible: true, ..Default::default() };
+        let (base_npc, pen) = (6.0e12, 1.0);
+        let (a, b) = (fitness(&ok(0.40, 8.0e12), "re", base_npc, pen), fitness(&ok(0.41, 1.2e13), "re", base_npc, pen));
+        assert!(b < a && (a + 0.40).abs() < 1e-8, "fitness {a} and {b}");
+        let bad = Candidate { re: 0.9, npc: 1.0e11, viol: 1e-6, ..Default::default() };
+        assert!(a < fitness(&bad, "re", base_npc, pen));
+        // the penalty starts from the worst feasible design when that scores above ref (designs dearer than the baseline)
+        let dear = Candidate { npc: 9.0e12, feasible: true, ..Default::default() };
+        let worst = fitness(&dear, "npc", base_npc, 0.0);
+        assert!(fitness(&Candidate { viol: 1e-6, ..dear.clone() }, "npc", base_npc, mx(base_npc + 1.0, worst)) > worst);
+    }
+
+    // a turbine count set as both ends of the range is the count searched, not the project's
+    #[test]
+    fn equal_wind_bounds_fix_the_turbine_count() {
+        let o = OptSettings { wind_min: 3, wind_max: 3, ..Default::default() };
+        let (p, prog, base) = (Project::default(), Progress::default(), SimResult::default());
+        let cx = Ctx { p: &p, o: &o, prog: &prog, pv: &[], clip: &[], cs: &[], wind: &[], fc: None, base: &base, rated: &[] };
+        let sp = Space::new(&cx);
+        assert_eq!(sp.decode(&sp.lo).0.wind_units, 3.0);
     }
 }
