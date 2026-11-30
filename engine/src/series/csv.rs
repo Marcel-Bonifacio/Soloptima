@@ -79,7 +79,7 @@ pub fn for_rows(text: &str, delim: u8, mut f: impl FnMut(usize, &[String]) -> bo
     }
 }
 
-/// A number filling the whole cell; with ';' as delimiter a decimal comma is read too ("12,5").
+/// A number filling the whole cell; with ';' or tab as delimiter a decimal comma is read too ("12,5").
 pub fn to_num(s: &str, comma: bool) -> Option<f64> {
     if s.is_empty() { return None; }
     let t = if comma && s.contains(',') && !s.contains('.') { s.replace(',', ".") } else { s.to_string() };
