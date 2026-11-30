@@ -190,6 +190,16 @@ fn pcs_no_load_loss_and_load_growth_and_genset_rating_limits() {
 }
 
 #[test]
+fn wind_turbine_losses_rating_and_heights() {
+    let bad = |f: &dyn Fn(&mut Project)| { let mut p = base(); f(&mut p); !valid(&p) };
+    // losses typed as a percent would give negative wind power
+    assert!(bad(&|x| x.wind.losses = 8.0) && bad(&|x| x.wind.losses = -0.1) && bad(&|x| x.wind.availability = 1.2)
+        && bad(&|x| x.wind.availability = f64::NAN) && !bad(&|x| x.wind.availability = 0.0));
+    assert!(bad(&|x| x.wind.rated_kw = 0.0) && bad(&|x| x.wind.hub_height = 0.0) && bad(&|x| x.wind.ref_height = -10.0)
+        && bad(&|x| x.wind.hub_height = 500.0) && !bad(&|x| { x.wind.hub_height = 120.0; x.wind.ref_height = 50.0; }));
+}
+
+#[test]
 fn layout_of_a_project_file() {
     let f = project(r#"{"location":{"lat":-8.5,"lon":115.2},"layout":{"polygons":[
         {"type":"site","latlngs":[[-8.5,115.2],[-8.5,115.201],[-8.499,115.201],[-8.499,115.2]],"base":6,"tilt":15,"azimuth":0,"east_west":false},

@@ -32,8 +32,10 @@ fn forecast_stats(p: &Project, fc: &dyn Forecast, pv: &[f64], kwp: f64, r: &mut 
     if s_l > 0.0 { f.load_nmae_h1 = e_l1 / s_l; f.load_nmae_da = e_ld / s_l; f.load_bias_da = b_ld / s_l; }
 }
 
-/// An hourly series at `k` steps per hour: held, or interpolated between the hour centres and scaled so each hour keeps its mean
-fn fill_steps(v: &[f64], k: usize, interp: bool) -> Cow<'_, [f64]> {
+/// An hourly series at `k` steps per hour: held, or interpolated between the hour centres and scaled so each hour keeps its mean.
+/// Interpolated steps stay at or below `cap` (the inverters' or turbines' rating): what the scaling puts above it goes to the
+/// hour's other steps in proportion to their room, so the hour keeps its energy.
+fn fill_steps(v: &[f64], k: usize, interp: bool, cap: f64) -> Cow<'_, [f64]> {
     if k == 1 || v.is_empty() { return Cow::Borrowed(v); }
     let n = v.len();
     let mut out = Vec::with_capacity(n * k);
@@ -47,6 +49,13 @@ fn fill_steps(v: &[f64], k: usize, interp: bool) -> Cow<'_, [f64]> {
         }
         let mean = out[start..].iter().sum::<f64>() / k as f64;
         if interp && mean > 0.0 { for x in &mut out[start..] { *x *= v[h] / mean; } } else if interp { for x in &mut out[start..] { *x = v[h]; } }
+        let steps = &mut out[start..];
+        let over: f64 = if interp { steps.iter().map(|&x| mx(0.0, x - cap)).sum() } else { 0.0 };
+        if over > 0.0 {
+            // one pass suffices: each step gains at most its own room, since the room in all exceeds the excess
+            let room: f64 = steps.iter().map(|&x| mx(0.0, cap - x)).sum();
+            for x in steps.iter_mut() { *x = if *x >= cap || room <= over { cap } else { *x + over * (cap - *x) / room }; }
+        }
     }
     Cow::Owned(out)
 }
@@ -153,13 +162,16 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
     let (n_steps, dt, step_min) = (HOURS * k, 1.0 / k as f64, 60.0 / k as f64);
     let interp = p.sim.subhourly == "interpolate";
     r.step_min = 60 / k as i32;
-    let pv_st = fill_steps(inp.pv_per_kwp, k, interp);
+    let pv_cap = (1.0 / p.pv.dc_ac_ratio) * (1.0 - p.pv.ac_losses) * p.pv.availability;
+    // interpolated steps stay within the inverters' and turbines' output (or the series' own highest hour, if above it)
+    let top = |v: &[f64], c: f64| v.iter().fold(c, |a, &x| mx(a, x));
+    let pv_st = fill_steps(inp.pv_per_kwp, k, interp, top(inp.pv_per_kwp, pv_cap));
     // Inverter clipping is in the PV profile of year 1. The inverter's AC rating does not degrade with the modules, so as the DC
     // power falls part of the clipped energy comes back: per kWp, min(f x, max(0, c - f p)) for output p, clipped energy x,
     // degradation factor f and AC limit c. Exact for hourly steps of whole-hour offsets; year 1 (f = 1) is unchanged.
-    let clip_st = if inp.pv_clip_per_kwp.len() == HOURS { fill_steps(inp.pv_clip_per_kwp, k, interp) } else { Cow::Borrowed(&[][..]) };
-    let pv_cap = (1.0 / p.pv.dc_ac_ratio) * (1.0 - p.pv.ac_losses) * p.pv.availability;
-    let wind_st = if has_wind { fill_steps(wind_pt, k, interp) } else { Cow::Borrowed(&[][..]) };
+    let clip_st = if inp.pv_clip_per_kwp.len() == HOURS { fill_steps(inp.pv_clip_per_kwp, k, interp, f64::INFINITY) } else { Cow::Borrowed(&[][..]) };
+    let wind_cap = p.wind.rated_kw * (1.0 - p.wind.losses) * p.wind.availability;
+    let wind_st = if has_wind { fill_steps(wind_pt, k, interp, top(wind_pt, wind_cap)) } else { Cow::Borrowed(&[][..]) };
     let sd = if k == 1 { bp.self_discharge } else { 1.0 - (1.0 - bp.self_discharge).powf(dt) };   // self-discharge per step
     // Random outages of the PV inverter blocks and the battery's PCS units, each only when set: how many there are
     let n_inv = if x.inverter_outages { (s.pv_kwp / p.pv.dc_ac_ratio / p.pv.inverter_unit_kw).ceil().max(1.0) as i32 } else { 0 };
@@ -191,8 +203,8 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
     let mut aux = vec![0.0; HOURS];
     let sh = local_shift(p)?;
     for i in 0..HOURS { put_local(&mut aux, i, aux_kw(p, s, if p.wx.tamb.len() == HOURS { p.wx.tamb[i] } else { 25.0 }), sh); }
-    let aux_st = fill_steps(&aux, k, interp);
-    let load_st = if p.load_sub.len() == n_steps { Cow::Borrowed(&p.load_sub[..]) } else { fill_steps(&p.load_kw, k, interp) };
+    let aux_st = fill_steps(&aux, k, interp, f64::INFINITY);
+    let load_st = if p.load_sub.len() == n_steps { Cow::Borrowed(&p.load_sub[..]) } else { fill_steps(&p.load_kw, k, interp, f64::INFINITY) };
 
     // Forecaster shared by the caller (optimiser candidates), or built from p.ems.
     let own_fc = if inp.forecast.is_none() && (pred || keep_hourly) {
@@ -360,7 +372,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                     }
                     if let Some(g) = &gy {
                         pin.grid.clear();
-                        pin.grid.extend((0..horizon).map(|j| g.hour_at(t + j, j > 0, fl.loading(lfc[j] - pfc[j]))));
+                        pin.grid.extend((0..horizon).map(|j| g.hour_at(t + j, j > 0, fl.cost_point(lfc[j] - pfc[j]))));
                     }
                     if x.tiers {
                         // the non-critical load of each hour, shed in the hours the plan knows the grid is down (critical only)
@@ -376,7 +388,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                         // the deferrable load goes into the hours of its windows where it costs least, then counts as load
                         planner.schedule_deferrable(&pin, &lfc, &pfc, &f.windows(t, horizon), f.d.kw, &mut dl_plan);
                         for j in 0..horizon { lfc[j] += dl_plan[j]; }
-                        if let Some(g) = &gy { for j in 0..horizon { pin.grid[j] = g.hour_at(t + j, j > 0, fl.loading(lfc[j] - pfc[j])); } }
+                        if let Some(g) = &gy { for j in 0..horizon { pin.grid[j] = g.hour_at(t + j, j > 0, fl.cost_point(lfc[j] - pfc[j])); } }
                     }
                     pin.pb = pb;   // the battery's power with the PCS units now in service; the EMS knows what is down when it plans
                     pin.u0 = prev_units;
@@ -407,8 +419,9 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
             let pv_load0 = mn(ppv, l);
             let r0 = l - pv_load0;
             let reserve = dg.reserve_load * l + dg.reserve_pv * pv_load0;
-            // Merit order of the hour: grid price against genset energy at the loading the residual would give the units.
-            let gh = match &gy { Some(g) if gh.up => g.hour_at(t, false, fl.loading(r0 - mn(r0, dis_limit))), _ => gh };
+            // Merit order of the hour: grid price against genset energy at the loading the residual would give the units, and
+            // the whole output of units held at their minimum by a smaller residual.
+            let gh = match &gy { Some(g) if gh.up => g.hour_at(t, false, fl.cost_point(r0 - mn(r0, dis_limit))), _ => gh };
             // While the grid is up no unit has to stay online, its spare import counts as reserve, and when it is cheaper it
             // serves the load before the gensets.
             let min_on_t = if gh.up { 0 } else if x.unit_outages { fl.min_on } else { min_on };
@@ -761,4 +774,24 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
 
     econ::economics(p, dg, s, soh, &mut r);
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fill_steps;
+
+    // interpolated quarter hours stay within the inverters' limit and keep each hour's energy: hourly 0.50, 0.8333 (clipped),
+    // 0.8333 went up to 0.877 without the limit
+    #[test]
+    fn interpolation_stays_within_the_ac_limit() {
+        let (cap, v) = (0.8333, [0.5, 0.8333, 0.8333, 0.4]);
+        assert!(fill_steps(&v, 4, true, f64::INFINITY).iter().any(|&x| x > 1.04 * cap), "the limit matters here");
+        let s = fill_steps(&v, 4, true, cap);
+        for (h, &vh) in v.iter().enumerate() {
+            let q = &s[h * 4..(h + 1) * 4];
+            assert!(q.iter().all(|&x| x <= cap + 1e-12), "hour {h}: {q:?}");
+            assert!((q.iter().sum::<f64>() / 4.0 - vh).abs() < 1e-12, "hour {h} keeps its mean: {q:?}");
+        }
+        assert_eq!(fill_steps(&v, 4, false, 0.6)[4..8], [0.8333; 4], "held steps are the hour's");
+    }
 }

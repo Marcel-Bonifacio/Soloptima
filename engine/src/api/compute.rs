@@ -2,7 +2,7 @@
 use super::{dump, Engine, R};
 use crate::ems::{day_ahead_schedule, forecast_benchmark_with};
 use crate::finance::{parse_finance, run_finance};
-use crate::forecast::{load_forecast_methods, pv_forecast_methods, MethodInfo};
+use crate::forecast::{load_forecast_methods, pv_forecast_methods, Forecaster, MethodInfo};
 use crate::json::{Error, Value};
 use crate::model::{Project, SimOptions, HOURS};
 use crate::optimizer::{optimize, parse_opt_settings, run_batch};
@@ -11,7 +11,7 @@ use crate::pv::{clearsky_pv_per_kwp, compute_pv_profile, compute_pv_profile_grou
 use crate::resource::{resource_years, sigma_sys, UncertaintyBudget};
 use crate::optimizer::Progress;
 use crate::sim::{checks_json, compare, comparison_to_json, result_checks, CheckBasis, grid_extension, parse_resilience, reliability_json, resilience, result_to_json, simulate, summary_json,
-                 SimInput, SimResult, Sizing};
+                 Forecast, PerfectForecast, SimInput, SimResult, Sizing};
 use crate::weather::WeatherService;
 use crate::{array_groups, data_qc, import_series, layout_used, parse_project, validate_layout, validate_project};
 use std::sync::atomic::Ordering::Relaxed;
@@ -42,7 +42,9 @@ pub fn run_simulation(p: &Project, raw: &Value) -> Result<Value, Error> {
     let prof = compute_pv_profile(p)?;
     let cs = clearsky_pv_per_kwp(p)?;
     let wind = if p.wind.units > 0 { wind_per_turbine(p)? } else { Vec::new() };
-    let si = SimInput { pv_per_kwp: &prof.ac_per_kwp, pv_clip_per_kwp: &prof.clip_per_kwp, pv_cs_per_kwp: &cs, wind_per_turbine: &wind, forecast: None };
+    // one forecaster for every run below (the forecasts do not depend on the size), not one each
+    let fc = Forecaster::new(&p.ems, &prof.ac_per_kwp, &cs, &p.load_kw, &wind);
+    let si = SimInput { pv_per_kwp: &prof.ac_per_kwp, pv_clip_per_kwp: &prof.clip_per_kwp, pv_cs_per_kwp: &cs, wind_per_turbine: &wind, forecast: Some(&fc) };
     let size = Sizing::of(p);
     let hyb = simulate(p, &si, &size, true)?;
     let base = simulate(p, &si, &Sizing::default(), true)?;
@@ -109,9 +111,12 @@ pub fn run_resilience(p: &Project, raw: &Value, prog: &Progress) -> Result<Value
     let rs = parse_resilience(raw)?;
     let prof = compute_pv_profile(p)?;
     let wind = if p.wind.units > 0 { wind_per_turbine(p)? } else { Vec::new() };
-    // the normal year-1 run under the study plans with the project's forecasters; only the predictive strategy needs the clear sky
+    // the normal year-1 run under the study plans with the project's forecasters; only the predictive strategy needs the clear
+    // sky, and the others no forecasts at all (the study does not use their skill), so a light stand-in spares building them
     let cs = if p.dg.strategy == "predictive" { clearsky_pv_per_kwp(p)? } else { Vec::new() };
-    let si = SimInput { pv_per_kwp: &prof.ac_per_kwp, pv_clip_per_kwp: &prof.clip_per_kwp, pv_cs_per_kwp: &cs, wind_per_turbine: &wind, forecast: None };
+    let none = (p.dg.strategy != "predictive").then(|| PerfectForecast::new(&prof.ac_per_kwp, &p.load_kw, &[]));
+    let si = SimInput { pv_per_kwp: &prof.ac_per_kwp, pv_clip_per_kwp: &prof.clip_per_kwp, pv_cs_per_kwp: &cs, wind_per_turbine: &wind,
+                        forecast: none.as_ref().map(|f| f as &dyn Forecast) };
     resilience(p, &si, &Sizing::of(p), &rs, prog)
 }
 

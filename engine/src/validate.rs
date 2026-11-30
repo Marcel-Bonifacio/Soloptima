@@ -150,6 +150,11 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(w.units >= 0, "Number of wind turbines must be non-negative.")?;
     need(w.v_in < w.v_rated && w.v_rated < w.v_out, "Wind turbine speeds must satisfy cut-in < rated < cut-out.")?;
     need(w.speed_scale > 0.0 && w.speed_scale <= 2.0, "The wind speed scale must be above 0 and at most 2.")?;
+    need(w.rated_kw > 0.0 && w.rated_kw <= 1e5, "Wind turbine rating must be above 0 kW and at most 100 000 kW.")?;
+    need((0.0..1.0).contains(&w.losses) && (0.0..=1.0).contains(&w.availability),
+         "Wind turbine losses must be at least 0 % and below 100 %, and their availability 0-100 %.")?;
+    need(w.hub_height > 0.0 && w.hub_height <= 300.0 && w.ref_height > 0.0 && w.ref_height <= 300.0,
+         "Wind hub and measurement heights must be above 0 m and at most 300 m.")?;
     need(b.self_discharge >= 0.0 && b.self_discharge < 0.1, "Battery self-discharge must be 0-10 % per hour.")?;
     need(outage_ok(b.pcs_unit_kw, b.pcs_outage_rate, b.pcs_repair_h),
          "PCS outages need a PCS unit of 1 to 100 000 kW, 0 to 100 failures a year and a repair time of 0.25 to 8760 h.")?;

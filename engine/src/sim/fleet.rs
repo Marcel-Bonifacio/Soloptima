@@ -150,13 +150,15 @@ impl Fleet {
         self.online(u).iter().zip(&self.groups).map(|(&n, g)| f64::from(n) * g.unit_kw * g.fuel.at(lf)).sum()
     }
 
-    /// Loading the units run at when they cover `kw` (at least their minimum loading); 75 % without a need
-    pub fn loading(&self, kw: f64) -> f64 {
-        if kw <= 1e-6 || self.units <= 0 { return 0.75; }
+    /// Loading the units run at when they cover `kw` (at least their minimum loading; 75 % without a need), and their output
+    /// per kWh of the need: above 1 when the need is below the units' minimum output, the rest going to the battery or dumped
+    pub fn cost_point(&self, kw: f64) -> (f64, f64) {
+        if kw <= 1e-6 || self.units <= 0 { return (0.75, 1.0); }
         let u = mx(1, mn(self.units_for(kw), self.units));
         let cap = self.cap(u);
-        if cap <= 0.0 { return 0.75; }
-        (kw / cap).clamp((self.gmin(u) / cap).max(0.01), 1.0)
+        if cap <= 0.0 { return (0.75, 1.0); }
+        let lf = (kw / cap).clamp((self.gmin(u) / cap).max(0.01), 1.0);
+        (lf, mx(1.0, lf * cap / kw))
     }
 
     /// Fleet rating (kW)
@@ -328,6 +330,9 @@ mod tests {
         assert_eq!(f.cap(2), 2.0 * 1000.0);
         assert_eq!(f.gmin(2), 2.0 * 1000.0 * 0.3);
         assert_eq!(f.fuel_lh(2, 1500.0), 2.0 * 1000.0 * FuelTable::new(&dg).unwrap().at(0.75));
+        // a need of 150 kW runs a unit at its 300 kW minimum: 2 kWh of output for each kWh of the need
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12;
+        assert!(near(f.cost_point(150.0), (0.3, 2.0)) && near(f.cost_point(1500.0), (0.75, 1.0)) && near(f.cost_point(0.0), (0.75, 1.0)));
     }
 
     // the draw of random outages: in service or not with one unit, the long-run share out the unavailability of an alternating

@@ -407,7 +407,7 @@ fn run(p0: &Project, o: &OptSettings, prog: &Progress) -> Result<Value, Error> {
         }
         out.set("at_boundary", edge);
         let pb = b.rating().map(|k| rated(p0, &o.gen_ratings[k]));
-        let full = simulate(pb.as_ref().unwrap_or(p0), &inp.sim(None), &b.s, true)?;
+        let full = simulate(pb.as_ref().unwrap_or(p0), &inp.sim(main.fc.as_ref().map(|f| f as _)), &b.s, true)?;
         out.set("best_detail", result_to_json(&full, true));
         out.set("comparison", comparison_to_json(&compare(&full, &main.base)));
     } else {

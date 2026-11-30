@@ -76,17 +76,19 @@ pub struct GridYear {
 impl GridYear {
     /// Hour `t` (taken in this year, so a plan past the year end wraps); `planned`: as the EMS knows it ahead. The grid is
     /// cheap when its price is below genset energy at 75 % loading.
-    pub fn hour(&self, t: usize, planned: bool) -> GridHour { self.hour_at(t, planned, 0.75) }
+    pub fn hour(&self, t: usize, planned: bool) -> GridHour { self.hour_at(t, planned, (0.75, 1.0)) }
 
-    /// `hour` with genset energy valued at loading `lf`, the loading the units would run at in that hour (`loading`)
-    pub fn hour_at(&self, t: usize, planned: bool, lf: f64) -> GridHour {
+    /// `hour` with genset energy valued at loading `lf`, the loading the units would run at in that hour, and `per` kWh of
+    /// genset output for each kWh the grid would supply instead (`Fleet::cost_point`): a small need still runs the units at
+    /// their minimum, so the grid is set against the fuel of that whole output
+    pub fn hour_at(&self, t: usize, planned: bool, (lf, per): (f64, f64)) -> GridHour {
         let t = t % HOURS;
         let up = if planned { self.planned_up[t] } else { self.up[t] };
         if !up { return GridHour::default(); }
         let price = self.price0[t] * self.esc + self.carbon_kwh;
         // no export at a negative price: the surplus is curtailed, which costs nothing
         let exp = if self.exp_price0 < 0.0 { 0.0 } else { self.exp };
-        GridHour { up, cheap: price < self.genset.kwh(lf), imp: self.imp, exp, price, exp_price: self.exp_price0 * self.esc }
+        GridHour { up, cheap: price < self.genset.kwh(lf) * per, imp: self.imp, exp, price, exp_price: self.exp_price0 * self.esc }
     }
 
     pub fn outages(&self) -> f64 { (0..HOURS).filter(|&t| !self.up[t] && (t == 0 || self.up[t - 1])).count() as f64 }
@@ -198,7 +200,11 @@ mod tests {
         let mut g = grid();
         g.import_price = 0.29;   // between the cost at 75 % (0.254 L/kWh) and at 30 % loading (0.297)
         let y = grid_year(&g, 1, 0.0, c, None);
-        assert!(!y.hour(0, false).cheap && y.hour_at(0, false, 0.3).cheap);
+        assert!(!y.hour(0, false).cheap && y.hour_at(0, false, (0.3, 1.0)).cheap);
+        // dearer than genset energy at 30 %, but cheaper than the fuel of units held at their minimum by a need a third of it
+        g.import_price = 0.5;
+        let y = grid_year(&g, 1, 0.0, y.genset.clone(), None);
+        assert!(!y.hour_at(0, false, (0.3, 1.0)).cheap && y.hour_at(0, false, (0.3, 3.0)).cheap);
     }
 
     #[test]

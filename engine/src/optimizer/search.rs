@@ -40,6 +40,8 @@ pub(crate) struct SearchOut {
     pub runs: Option<Value>,
     /// MOPSO front quality (with the front statistics only)
     pub quality: Option<Value>,
+    /// the forecaster of a predictive EMS, for the best design's run with its hourly detail
+    pub fc: Option<Forecaster>,
 }
 
 /// A size and the index of its genset rating among the candidates (None: the project's rating)
@@ -65,16 +67,16 @@ pub(crate) fn keep_best(v: &[Candidate], obj: &str, best: &mut Candidate, found:
 
 /// The given sizes of one project simulated against its own diesel-only baseline (the fixed designs of a two-way map)
 pub(crate) fn evaluate_sizes(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, sizes: &[Pick]) -> Result<(SimResult, Vec<Candidate>), Error> {
-    with_ctx(p, inp, o, prog, |cx| par_eval(cx, sizes, None))
+    with_ctx(p, inp, o, prog, forecaster(p, inp).as_ref(), |cx| par_eval(cx, sizes, None))
 }
 
-/// What every search of a project shares: one forecaster, the diesel-only baseline and the project at each genset rating.
-/// Runs `f` with them and returns the baseline with its answer.
-fn with_ctx<T>(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, f: impl FnOnce(&Ctx) -> Result<T, Error>) -> Result<(SimResult, T), Error> {
-    let fc = forecaster(p, inp);
-    let base = simulate(p, &inp.sim(fc.as_ref().map(|f| f as _)), &Sizing::default(), false)?;
+/// What every search of a project shares: one forecaster (`fc`), the diesel-only baseline and the project at each genset
+/// rating. Runs `f` with them and returns the baseline with its answer.
+fn with_ctx<T>(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, fc: Option<&Forecaster>, f: impl FnOnce(&Ctx) -> Result<T, Error>)
+    -> Result<(SimResult, T), Error> {
+    let base = simulate(p, &inp.sim(fc.map(|f| f as _)), &Sizing::default(), false)?;
     let rated = rated_all(p, o);
-    let cx = Ctx { p, o, prog, pv: &inp.pv, clip: &inp.clip, cs: &inp.cs, wind: &inp.wind, fc: fc.as_ref(), base: &base, rated: &rated };
+    let cx = Ctx { p, o, prog, pv: &inp.pv, clip: &inp.clip, cs: &inp.cs, wind: &inp.wind, fc, base: &base, rated: &rated };
     let t = f(&cx)?;
     Ok((base, t))
 }
@@ -89,7 +91,9 @@ fn rated_all(p: &Project, o: &OptSettings) -> Vec<Project> { o.gen_ratings.iter(
 
 pub(crate) fn search(p: &Project, inp: &Inputs, o: &OptSettings, prog: &Progress, detail: bool) -> Result<SearchOut, Error> {
     let mut out = SearchOut::default();
-    (out.base, ()) = with_ctx(p, inp, o, prog, |cx| if o.algorithm == "grid" { search_grid(cx, detail, &mut out) } else { meta::search_meta(cx, &mut out) })?;
+    let fc = forecaster(p, inp);
+    (out.base, ()) = with_ctx(p, inp, o, prog, fc.as_ref(), |cx| if o.algorithm == "grid" { search_grid(cx, detail, &mut out) } else { meta::search_meta(cx, &mut out) })?;
+    out.fc = fc;
     Ok(out)
 }
 
