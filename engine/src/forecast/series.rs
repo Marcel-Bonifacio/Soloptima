@@ -64,6 +64,9 @@ pub struct SeriesForecaster {
     cum_err_day: Vec<f64>,
     /// neural network weights, one snapshot per month
     mlp: Vec<Vec<f64>>,
+    /// the most the index may be forecast at: 1.35 x clear sky for PV; 5 x the mean for a load, or its highest hour if more;
+    /// for wind the highest hour (`at_most_peak`)
+    cap: f64,
 }
 
 impl SeriesForecaster {
@@ -103,9 +106,11 @@ impl SeriesForecaster {
                 if r[k] > thr { s30a[t] += a[k]; s30r[t] += r[k]; }
             }
         }
+        // a load whose peak is more than 5 times its mean keeps forecasts up to the peak
+        let cap = if pv { 1.35 } else { crate::sim::mx(5.0, a.iter().fold(0.0, |s, &x| crate::sim::mx(s, x)) / r[0]) };
         let mut f = SeriesForecaster {
             method: m, pv, sigma: noise_sigma, act: a, ref_: r, y, yff, cum_act, cum_ref, lev: vec![], s30a, s30r, z: vec![], theta: vec![],
-            analog: vec![], members: vec![], cum_err_intra: vec![], cum_err_day: vec![], mlp: vec![],
+            analog: vec![], members: vec![], cum_err_intra: vec![], cum_err_day: vec![], mlp: vec![], cap,
         };
         if m == Method::Noisy { f.z = ar1_series(seed, 0.85); }
         f.build_ets();
@@ -117,6 +122,13 @@ impl SeriesForecaster {
             _ => {}
         }
         f
+    }
+
+    /// Forecasts at most the highest hour of the series, for wind: its turbines' output at rated speed (after losses), which
+    /// 5 x the mean is below at a capacity factor under 20 % and above otherwise
+    pub fn at_most_peak(mut self) -> SeriesForecaster {
+        if !self.pv { self.cap = self.act.iter().fold(0.0, |s, &x| crate::sim::mx(s, x)) / self.ref_[0]; }
+        self
     }
 
     fn ratio(&self, a: i32, b: i32) -> f64 {
@@ -314,7 +326,26 @@ impl SeriesForecaster {
             }
             _ => {}
         }
-        let y = crate::sim::clamp(self.base(self.method, issue, tgt), 0.0, if self.pv { 1.35 } else { 5.0 });
+        let y = crate::sim::clamp(self.base(self.method, issue, tgt), 0.0, self.cap);
         y * self.ref_[t]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Wind at rated output one day in ten (capacity factor 10 %): forecasts reach rated output, not 5 x the mean (half of it).
+    // Half the days (50 %): forecasts stay at or below rated output, not up to 2.5 times it.
+    #[test]
+    fn wind_forecasts_reach_rated_output_and_no_more() {
+        let wind = |every: usize| -> Vec<f64> { (0..HOURS).map(|t| if (t / 24) % every == 0 { 1.0 } else { 0.0 }).collect() };
+        let low = SeriesForecaster::new("ets", &wind(10), &[], 0.15, 24680).at_most_peak();
+        let t = (24 * 50 + 12) as i32;   // midday of a windy day
+        assert!((low.at(t, t) - 1.0).abs() < 1e-9, "forecast {} kW", low.at(t, t));
+        assert!((SeriesForecaster::new("ets", &wind(10), &[], 0.15, 24680).at(t, t) - 1.0).abs() < 1e-9, "a load as peaky reaches its peak too");
+        let high = SeriesForecaster::new("ets", &wind(2), &[], 0.15, 24680).at_most_peak();
+        let top = (0..HOURS as i32).flat_map(|t| [0, 1, 6, 24].map(|l| high.at(t, t + l))).fold(0.0, f64::max);
+        assert!(top <= 1.0 + 1e-9, "forecasts up to {top} kW (1.18 kW under the cap of 5 x the mean)");
     }
 }

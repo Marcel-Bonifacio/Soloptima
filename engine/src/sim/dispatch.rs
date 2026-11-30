@@ -197,7 +197,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
     let mut prev_units = 0i32;
     // with forced outages, which units run (they run on across the years) and the starts of each group in a step
     let (mut by_unit, mut starts_g) = (x.unit_outages.then(|| UnitRun::new(&fleet)), vec![0.0; ng]);
-    let mut cc_hold = false;  // cycle charging: gensets are charging the battery toward the setpoint, so it holds its energy
+    let mut cc_hold = false;   // cycle charging: gensets are charging the battery toward the setpoint, so it holds its energy
 
     // Auxiliary load by local hour (ambient shifted to local time as in the PV model). It does not grow with the load.
     let mut aux = vec![0.0; HOURS];
