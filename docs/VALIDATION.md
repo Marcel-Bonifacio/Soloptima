@@ -19,7 +19,7 @@ hexadecimal floats are refused (details in `docs/ipc.md`).
 
 Some answers now differ from version 1 on purpose. Where a change moved a parity fixture, the fixture was written again by the
 Rust engine (`SOLOPTIMA_BLESS=1`, `engine/tests/common/bless.rs`), so for these cases the parity tests guard against
-unplanned change, not against version 1. Year 1 of a project without wind is as in version 1.
+unplanned change, not against version 1. Year 1 of a project without wind, the predictive EMS, a grid connection, forced outages, interpolated sub-hourly steps or an initial state of health below 100 % is as in version 1.
 
 | Change | What moves in an existing project |
 |---|---|
@@ -28,6 +28,17 @@ unplanned change, not against version 1. Year 1 of a project without wind is as 
 | Inverter clipping is given back as the modules degrade (the AC rating does not degrade) | PV energy from year 2 on in projects that clip (high DC/AC ratio); year 1 unchanged |
 | Cost per genset start (0 by default) | Nothing until a cost is entered; then O&M, NPC and LCOE. The dispatch does not change: the cost is not part of the EMS plan |
 | Features added in 2.1 (grid, sub-hourly steps, mixed fleets, outages, reserve energy) | Nothing while they are off |
+| Predictive EMS: PV that the gensets' minimum loading leaves over for the battery counts toward the planned charge; the gensets charged it again on top | Predictive projects: less genset charging and fuel. Example study, predictive, year 1: genset energy to the battery 140 MWh → 14 MWh, fuel −0.001 %, renewable fraction 23.807 % → 23.822 %, NPC −0.005 %. The other predictive fixtures (forecaster runs, the optimiser and resource-year cases) move by about as much |
+| Predictive EMS: the plan prices fuel, O&M and the terminal value at each project year's prices (escalated, with the carbon and pollutant prices), as the grid's merit order does; they stayed at year 1 without carbon | Predictive projects from year 2 when fuel or O&M escalate, and from year 1 with a carbon or pollutant price. No fixture case has either (the predictive cases run year 1 without a carbon price) |
+| The initial state of charge is a share of the capacity at the initial state of health | Only projects with an initial SOH below 100 %: less stored energy at the start |
+| Forced outages of gensets, inverter blocks and PCS units start and end at the nearest step; they were rounded outward, a step longer on average | Projects with forced outages: about one step less time out per outage (a 4 h repair in hourly steps averages 4.1 h, it was 5 h). No fixture case has outages |
+| Random grid outages last whole hours drawn from a geometric distribution with the mean set; the rounded exponential held to 1 h ran long (+35 % at 1 h, +1 % at 6 h) | Projects with random grid outages: another draw for the same seed, and shorter outages on average where the mean length is a few hours |
+| With genset outages, starts are counted by unit: a unit standing by that replaces one that tripped is a start | Projects with genset outages: more starts, and more start cost where starts are priced |
+| Interpolated 15 and 30 minute PV and wind stay within the inverter and turbine ratings, each hour keeping its energy | 15 and 30 minute runs with interpolated hourly data: PV and wind within the hours at or near their rating |
+| Grid against gensets: a residual below the units' minimum output is set against the fuel of that whole output | Grid-connected projects: small residuals are imported rather than run a unit at its minimum (a test project with the grid at 5 per kWh, some 20 times genset energy, imports 23 kWh a year where it imported none) |
+| Optimiser: objective re ranks by renewable fraction, then NPC (compared, not added); infeasible designs never score above feasible ones in the metaheuristics; sizes are told apart to a thousandth of their range; equal wind bounds fix the turbine count | Optimiser runs with objective re, metaheuristic runs in which an infeasible design led, and grids over small ranges. Fixtures: the convergence values of "hshoa fixed wind re" move by 5e-4 (the cost no longer enters them), its best design is unchanged |
+| MLP forecaster: a new network each month (it carried on from the month before, which had trained on this month's hours) | MLP forecasts and every run planned on them: example study, MLP load nMAE 1 h ahead 0.08 % → 0.35 %, 24 h ahead 0.08 % → 0.41 %; PV 20.0 % → 20.3 % and 20.6 % → 21.4 %. The lower skill is the honest one |
+| Wind forecasts are capped at the turbines' highest output, loads at 5 × their mean or their peak if higher; both were capped at 5 × the mean | Predictive projects with turbines, where the wind forecast passed the turbines' highest output or, at a capacity factor under 20 %, was held below it. Fixtures: the wind forecaster's hash moves, its sampled values do not |
 
 ## How the engine is checked
 
