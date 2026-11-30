@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { defaultLibrary, checks, applyToModel, exportCsv, importCsv, importJson, parseCsv, selectedIn, EQ_TYPES } from '../src/lib/equip/library.js';
+import { defaultLibrary, cableClass, checks, applyToModel, exportCsv, importCsv, importJson, parseCsv, selectedIn, EQ_TYPES } from '../src/lib/equip/library.js';
 import { buildSld } from '../src/lib/equip/sld.js';
 
 // a case the engine's electrical tests check: its project and the design and protection study of it
@@ -20,6 +20,18 @@ test('the built-in library has every type and finds the selected datasheets', ()
   for (const t of Object.keys(EQ_TYPES)) assert.ok(lib[t].length > 0, t);
   assert.equal(selectedIn(project(), 'pv').id, 'pv600');
   assert.equal(checks('pv', lib.pv[1]).warn.length, 0);
+});
+
+test('cables are classed by their rated voltage, as the engine classes them', () => {
+  const cls = (rating) => cableClass({ rating });
+  for (const c of defaultLibrary().cable) assert.equal(cls(c.rating), c.id.slice(0, 2), c.id);
+  assert.equal(cls('6.35/11 kV'), 'mv', 'not LV for the "1 kV" in "11 kV"');
+  assert.equal(cls('3,6/6 kV'), 'mv');
+  assert.equal(cls('0,6/1 kV'), 'lv');
+  assert.equal(cls('1kV'), 'lv');
+  assert.equal(cls('0.6/1.0 kV XLPE'), 'lv');
+  assert.equal(cls('1.5 kV DC'), 'dc');
+  assert.equal(cls(''), 'mv');
 });
 
 test('checks flag an implausible datasheet', () => {

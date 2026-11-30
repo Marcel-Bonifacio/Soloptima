@@ -133,8 +133,15 @@ export function migrateEquipment(p) {
 }
 
 export const findIn = (lib, t, id) => ((lib && lib[t]) || []).find((e) => e.id === id);
-// dc, lv or mv, from a cable's rating text
-export const cableClass = (c) => (/dc/i.test(c.rating || '') ? 'dc' : /0\.6\/1|1 kv|0,6/i.test(c.rating || '') ? 'lv' : 'mv');
+// dc, lv or mv, from a cable's rating text: LV when the voltage before "kV" (U of U0/U) is at most 1 kV, as in "0.6/1 kV". A
+// "1 kv" anywhere in the text took "6.35/11 kV" for LV. As cable_class of engine/src/electrical/util.rs.
+export function cableClass(c) {
+  const r = String(c.rating || '').toLowerCase();
+  if (r.includes('dc')) return 'dc';
+  const m = r.match(/([\d.,]+)\s*kv/);
+  if (m) return parseFloat(m[1].replace(/,/g, '.')) <= 1 ? 'lv' : 'mv';
+  return /0\.6\/1|0,6/.test(r) ? 'lv' : 'mv';
+}
 export const selectedIn = (P, t) => findIn(P.equipment.lib, t, P.equipment.sel[t]);
 export const newId = (t) => t + Math.random().toString(36).slice(2, 8);
 

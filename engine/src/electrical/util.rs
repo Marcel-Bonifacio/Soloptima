@@ -27,18 +27,37 @@ impl C {
 
 pub const SQ3: f64 = 1.732_050_807_568_877_2;
 
-/// Whether a conductor material is aluminium (else copper)
-pub fn is_al(material: &str) -> bool { material.to_lowercase().contains("al") }
+/// Whether a conductor material is aluminium (else copper): a word "Al" or "Alu", or one that starts "alumin" (aluminium,
+/// aluminum), so "Cu annealed" stays copper
+pub fn is_al(material: &str) -> bool {
+    material.to_lowercase().split(|c: char| !c.is_alphabetic()).any(|w| w == "al" || w == "alu" || w.starts_with("alumin"))
+}
 /// Temperature coefficient of a conductor material: aluminium or copper
 pub fn alpha(material: &str) -> f64 { if is_al(material) { 0.00403 } else { 0.00393 } }
 /// Resistance of a cable datasheet at T °C, Ω/m
 pub fn r_at(cab: &Value, t: f64) -> f64 { cab.get("r20", 0.0) * (1.0 + alpha(cab.at("material").str()) * (t - 20.0)) / 1000.0 }
 /// At its 70 °C operating temperature
 pub fn r_hot(cab: &Value) -> f64 { r_at(cab, 70.0) }
-/// dc, lv or mv, from a cable's rating text
+/// dc, lv or mv, from a cable's rating text: LV when the voltage before "kV" (U of U0/U) is at most 1 kV, as in "0.6/1 kV". A
+/// "1 kv" anywhere in the text took "6.35/11 kV" for LV. As cableClass of ui/src/lib/equip/library.js.
 pub fn cable_class(cab: &Value) -> &'static str {
     let r = cab.at("rating").str().to_lowercase();
-    if r.contains("dc") { "dc" } else if r.contains("0.6/1") || r.contains("1 kv") || r.contains("0,6") { "lv" } else { "mv" }
+    if r.contains("dc") { return "dc"; }
+    if let Some(u) = rated_kv(&r) { return if u <= 1.0 { "lv" } else { "mv" }; }
+    if r.contains("0.6/1") || r.contains("0,6") { "lv" } else { "mv" }
+}
+/// The number just before the first "kv" that has one (spaces between allowed, a decimal comma read as a point), read as
+/// parseFloat reads it (NaN when it is no number); None without one
+fn rated_kv(r: &str) -> Option<f64> {
+    for (i, _) in r.match_indices("kv") {
+        let head = r[..i].trim_end();
+        let num = &head[head.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',').len()..];
+        if num.is_empty() { continue; }
+        let t = num.replace(',', ".");
+        let t = t.match_indices('.').nth(1).map_or(t.as_str(), |(k, _)| &t[..k]);
+        return Some(t.parse().unwrap_or(f64::NAN));
+    }
+    None
 }
 
 /// A datasheet of type t with this id in a library, or null
@@ -165,5 +184,21 @@ mod tests {
         assert_eq!(fmt_num(f64::NAN, 1), "\u{2013}");
         assert_eq!(fmt_pct(0.01234, 2), "1.23 %");
         assert_eq!(fmt_num(-1500.0, 0), "-1,500");
+    }
+
+    #[test]
+    fn cables_are_classed_by_their_rated_voltage_and_conductor() {
+        let cls = |r: &str| cable_class(&obj(vec![("rating", r.into())]));
+        assert_eq!(cls("6.35/11 kV"), "mv", "not LV for the \"1 kV\" in \"11 kV\"");
+        assert_eq!(cls("3,6/6 kV"), "mv");
+        assert_eq!(cls("12/20 kV"), "mv");
+        assert_eq!(cls("0.6/1 kV"), "lv");
+        assert_eq!(cls("0,6/1 kV"), "lv");
+        assert_eq!(cls("0.6/1.0kV XLPE"), "lv");
+        assert_eq!(cls("1 kV"), "lv");
+        assert_eq!(cls("1.5 kV DC"), "dc");
+        assert_eq!(cls(""), "mv");
+        assert!(is_al("Al") && is_al("AL") && is_al("Aluminium") && is_al("aluminum") && is_al("Al (stranded)") && is_al("Alu"));
+        assert!(!is_al("Cu") && !is_al("Cu annealed") && !is_al("Copper, plain annealed") && !is_al(""));
     }
 }
