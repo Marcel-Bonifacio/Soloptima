@@ -78,13 +78,14 @@
 
   // ---------------------------------------------------------------- drawing: the GPU renderer, else the canvas
   // a failed GPU call (the shell drops a failed device and sets it up afresh, without the scene) is tried again once, with the
-  // scene and the image sent again; failing again, the canvas draws for good. A frame drawn resets the try.
-  let lost = $state(0), gLost = $state(0), retried = false;
+  // scene and the image sent again; failing again within a minute, the canvas draws for good, so a device that keeps failing
+  // does not have the scene and the image sent over and over. A failure after a minute of frames gets its own try.
+  let lost = $state(0), gLost = $state(0), retriedAt = -Infinity;
   function gpuFailed() {
     if (gpu === false) return;
     // said only when it had drawn: without a graphics adapter the canvas takes over quietly, as it always has
-    if (retried) { if (gpu) toast('The graphics card failed: the 3D view is drawn without it, more slowly.', true); gpu = false; return; }
-    retried = true;
+    if (performance.now() - retriedAt < 60000) { if (gpu) toast('The graphics card failed: the 3D view is drawn without it, more slowly.', true); gpu = false; return; }
+    retriedAt = performance.now();
     gSent = null; gLast = '';
     lost++; gLost++;
   }
@@ -183,7 +184,6 @@
       do {
         again = false;
         const v = frameView(), px = await gpuCall('view3d_frame', v);
-        retried = false;
         if (!canvas) return;
         if (canvas.width !== v.w || canvas.height !== v.h) { canvas.width = v.w; canvas.height = v.h; }
         canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px), v.w, v.h), 0, 0);
