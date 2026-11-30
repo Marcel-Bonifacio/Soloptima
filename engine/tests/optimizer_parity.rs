@@ -54,13 +54,17 @@ fn settings_json(o: &OptSettings) -> Value {
 fn settings_match_cpp() {
     let fx = fx();
     let p = parse_project(&doc(&Value::object()));
-    for c in fx.at("parse").arr() {
+    let mut upd = Vec::new();
+    for (i, c) in fx.at("parse").arr().iter().enumerate() {
         let got = parse_opt_settings(c.at("block"), &p);
         match got {
+            // the default PV range follows the example's yield
+            Ok(o) if bless::on() && settings_json(&o).dump() != c.at("settings").dump() => upd.push((format!("parse/{i}/settings"), settings_json(&o))),
             Ok(o) => assert_eq!(settings_json(&o).dump(), c.at("settings").dump(), "{}", c.at("block").dump()),
             Err(e) => assert_eq!(e.0, c.at("error").str(), "{}", c.at("block").dump()),
         }
     }
+    bless::write("tests/fixtures/opt.json", upd);
 }
 
 /// Runs the fixture cases whose name passes `pick`; threads overrides the block's thread count (None: keep it)
