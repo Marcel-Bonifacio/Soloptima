@@ -130,8 +130,8 @@ impl Rng {
     pub(super) fn exp(&mut self, mean: f64) -> f64 { -mean * (1.0 - self.next()).ln() }
 }
 
-/// Random outages of one year: up-times between outages and outage lengths are exponential, with means that give
-/// `outages_per_year` outages of `outage_hours` on average (each at least one hour). Each year has its own draw.
+/// Random outages of one year: up-times between outages are exponential and outage lengths geometric in whole hours (at least
+/// one), with means that give `outages_per_year` outages of `outage_hours` on average. Each year has its own draw.
 fn random_outages(g: &GridParams, year: i32, up: &mut [bool]) {
     let n = g.outages_per_year;
     if n <= 0.0 { return; }
@@ -141,7 +141,9 @@ fn random_outages(g: &GridParams, year: i32, up: &mut [bool]) {
     let mut t = rng.exp(gap);
     while t < HOURS as f64 {
         let s = t as usize;
-        let d = rng.exp(dur).round().max(1.0) as usize;
+        // The whole-hour form of the exponential, so the mean stays dur: a rounded exponential held to at least 1 h averages
+        // more (35 % more at 1 h)
+        let d = 1 + rng.exp(-1.0 / (1.0 - 1.0 / dur).ln()).floor() as usize;
         for x in up.iter_mut().skip(s).take(d) { *x = false; }
         t = (s + d) as f64 + rng.exp(gap);
     }
@@ -236,6 +238,12 @@ mod tests {
         for yr in 1..=200 { let y = grid_year(&g, yr, 0.0, flat(0.3), None); n += y.outages(); h += y.up.iter().filter(|u| !**u).count() as f64; }
         assert!((n / 200.0 - 20.0).abs() < 1.5, "mean outages {}", n / 200.0);
         assert!((h / n - 6.0).abs() < 0.8, "mean length {}", h / n);
+        // short outages keep their mean too (a 1 h floor on a rounded draw made 1.5 h about 1.76 h)
+        g.outages_per_year = 40.0;
+        g.outage_hours = 1.5;
+        let (mut n, mut h) = (0.0, 0.0);
+        for yr in 1..=200 { let y = grid_year(&g, yr, 0.0, flat(0.3), None); n += y.outages(); h += y.up.iter().filter(|u| !**u).count() as f64; }
+        assert!((h / n - 1.5).abs() < 0.05, "mean length {}", h / n);
     }
 
     #[test]

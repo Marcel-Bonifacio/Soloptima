@@ -1,7 +1,7 @@
 //! Dispatch over the project years, hour by hour or in 30 or 15 minute steps, and the battery ageing (simulate in src/sim.cpp).
 use super::ageing::CycleCount;
 use super::deferrable::Flex;
-use super::fleet::share_up;
+use super::fleet::{share_up, UnitRun};
 use super::planner::{fr_fits, fr_headroom};
 use super::{aux_kw, clamp, econ, grid_year, mn, mx, Extras, GensetCost, plan_input, Fleet, Forecast, FuelTable, GridHour, GroupYear, Hourly, Planner, SimInput, SimResult, Sizing, YearResult};
 use crate::forecast::Forecaster;
@@ -183,7 +183,9 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
     let mut soh = if has_bess { bp.soh_init } else { 1.0 };
     let mut e = if has_bess { s.bess_kwh * soh * bp.soc_init } else { 0.0 };   // SOC is a share of the aged capacity
     let mut prev_units = 0i32;
-    let mut cc_hold = false;   // cycle charging: gensets are charging the battery toward the setpoint, so it holds its energy
+    // with forced outages, which units run (they run on across the years) and the starts of each group in a step
+    let (mut by_unit, mut starts_g) = (x.unit_outages.then(|| UnitRun::new(&fleet)), vec![0.0; ng]);
+    let mut cc_hold = false;  // cycle charging: gensets are charging the battery toward the setpoint, so it holds its energy
 
     // Auxiliary load by local hour (ambient shifted to local time as in the PV model). It does not grow with the load.
     let mut aux = vec![0.0; HOURS];
@@ -273,7 +275,8 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         let mut aux_unmet = 0.0;         // auxiliary energy left unserved once the whole site load is unmet
         // Forced outages of the year: the units of each group available in each step, and the fleet they leave
         let outs = x.unit_outages.then(|| fleet.outages(dg.outage_rate, dg.repair_h, dg.outage_seed, yr, k));
-        if let Some((_, c, h)) = &outs { y.unit_outages = *c; y.unit_outage_h = *h; }
+        if let Some((_, c, h, _)) = &outs { y.unit_outages = *c; y.unit_outage_h = *h; }
+        if let Some(b) = by_unit.as_mut() { b.new_year(); }
         // the share of the inverter blocks and of the PCS units in service in each step of the year
         let inv_up = (n_inv > 0).then(|| share_up(n_inv, p.pv.inverter_outage_rate, p.pv.inverter_repair_h, dg.outage_seed, yr, INVERTERS, k));
         if let Some((_, c, h)) = &inv_up { y.inverter_outages = *c; y.inverter_outage_h = *h; }
@@ -287,7 +290,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         for ts in 0..n_steps {
             let (t, sub) = (ts / k, ts % k);   // the hour and the step within it
             let ti = t as i32;
-            if let Some((av, _, _)) = &outs {
+            if let Some((av, _, _, _)) = &outs {
                 let row = &av[ts * ng..(ts + 1) * ng];
                 if row != &avail_now[..] { avail_now = row.to_vec(); fl_now = Some(fleet.with_available(row)); }
             }
@@ -680,7 +683,13 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
             y.gen_dump += dump * dt;
             y.fuel_l += fuel_l;
             y.unit_hours += uf * dt;
-            if u > prev_units { y.starts += f64::from(u - prev_units); }
+            // Starts: with forced outages by unit (a unit standing by that replaces one that tripped starts), else the rise in
+            // the units online
+            if let (Some(b), Some((_, _, _, down))) = (by_unit.as_mut(), &outs) {
+                starts_g.fill(0.0);
+                b.step(down, ts, if mixed { fl.online(u) } else { std::slice::from_ref(&u) }, &mut starts_g);
+                y.starts += starts_g.iter().sum::<f64>();
+            } else if u > prev_units { y.starts += f64::from(u - prev_units); }
             if mixed {
                 // each group's units share the output at one loading
                 let (on, was) = (fl.online(u), fl.online(prev_units));
@@ -690,7 +699,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                     gy_.unit_hours += n * dt;
                     gy_.gen_kwh += n * gr.unit_kw * lf * dt;
                     if n > 0.0 { gy_.fuel_l += n * gr.unit_kw * gr.fuel.at(lf) * dt; }
-                    if on[g] > was[g] { gy_.starts += f64::from(on[g] - was[g]); }
+                    if by_unit.is_some() { gy_.starts += starts_g[g]; } else if on[g] > was[g] { gy_.starts += f64::from(on[g] - was[g]); }
                 }
             }
             prev_units = u;
