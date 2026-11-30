@@ -7,3 +7,7 @@ regenerated any more: change one only for a deliberate change of the engine's an
 
 To change one: run the parity tests with `SOLOPTIMA_BLESS=1` (`tests/common/bless.rs` writes the new answers), read the diff of
 this folder, and list the change in docs/VALIDATION.md (Deliberate changes since version 1).
+
+Record them on macOS on Apple silicon, as the Check workflow tests them there: Windows and Linux round a few values differently
+in the last digit. Without a Mac, push the change to a branch named `fixtures/...`: the Fixtures workflow
+(.github/workflows/fixtures.yml) records them on GitHub's macOS machine, prints what moved and keeps the folder as an artifact.
