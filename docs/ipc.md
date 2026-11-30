@@ -204,7 +204,9 @@ default `cm`) and `rh` (with `rh_units`: `pct` or `fraction`); the result holds 
   A fused sum differs in the last digit, so the C++ engine itself gives slightly different hourly means on arm64 and x86-64.
 - Two Rust habits that change bytes, avoided in the port: an `f64` iterator `sum()` starts at -0.0 (the C++ sum starts at +0),
   and `f64::max(0.0, x)` may return -0.0 (`std::max(0.0, x)` returns +0). Later ports of sums and clamps need the same care.
-- Differences: hexadecimal floats are not read in cells; a file must be valid UTF-8.
+- Differences: hexadecimal floats are not read in cells; a file must be valid UTF-8. Changed since version 1 (outside the
+  scenarios of the fixture): a weather cell at or below -990 (-999, -9999) is missing, not a value, and tab-separated files
+  read decimal commas as semicolon files do.
 
 ### Weather services (session 2.4)
 
@@ -219,6 +221,8 @@ tests touches the network. `parallel_map` is the 3-thread download of several ye
   with a fake: the generator's header shows how.
 - The one that cannot be compared with the C++ engine is `fetch_horizon`, which lives in the `/api/horizon` route of
   src/main.cpp; its test checks the turn to north by hand.
+- Beyond the port: a NASA POWER year with fewer than 8760 hours is refused instead of padded, and
+  `fetch_weather_years_or_cancel` (the variability job) makes no further request once the job is cancelled.
 
 ### Finance (session 2.9)
 
@@ -413,6 +417,10 @@ inputs (`eval.rs`), the baseline and the grid with Hooke-Jeeves pattern search [
 reads with O_NOFOLLOW, `no_link`, `make_private_dirs` that stops at the root, `valid_id` with the Windows device names,
 `iso_time`), `mod.rs` (profiles, projects and meta, terms, duplicate), `reports.rs` (reports, index, ids never reused),
 `datadir.rs` (`find_data_dir`, `change_data_dir` move and use, settings and update preferences, `remove_temp_files` is in `Storage`).
+Since the port, `write_atomic` syncs the file before the rename (and the folder after it on POSIX), `remove_temp_files`
+removes only `.<name>.<6 characters>.tmp` files in the data folder, `reports`, `users/*` and `users/*/projects`, `projects`
+also lists a project file without its meta (name from the project, `updated` from the file time), and on Windows a folder
+is stored and shown without the `\\?\` prefix of a canonical path.
 
 - `engine/tests/storage.rs`: a data folder with bad entries is planted, and 53 scripted steps give what the C++ `Storage` gives
   (`tests/gen_storage_fixtures.cpp`; times and random ids are normalised, lists with equal times compared as sets). Planted links,
@@ -434,7 +442,8 @@ reads with O_NOFOLLOW, `no_link`, `make_private_dirs` that stops at the root, `v
 - `engine/src/api/` is the rest of src/main.cpp: the commands (`mod.rs`: info, legal, profiles, settings, projects, reports,
   cache; `compute.rs`: weather, horizon, forecasts, import, data checks, PV, PV reference, tilt scan, benchmark, batch,
   simulate (`run_simulation`), EMS schedule, optimise, variability) and the job table (`jobs.rs`: a thread per job, 8 kept,
-  results of runs finished over 30 s ago dropped by `cache_clear`). `engine/tests/api.rs` checks the messages, the store, a
+  a ninth dropping the oldest finished one, or cancelling the oldest when all eight run; results of runs finished over 30 s
+  ago dropped by `cache_clear`). `engine/tests/api.rs` checks the messages, the store, a
   simulation equal to the command line's and an optimisation job.
 - `simulate` adds `result.summary` (`engine/src/sim/summary.rs`): `monthly` (year 1 by month plus the year: load, pv, wind,
   bess, gen, gch, unmet, curt, dump, fuel, re), `flow` (year-1 energy flow: d_e, loss, aux, thru, show_de, inp, out, gap,

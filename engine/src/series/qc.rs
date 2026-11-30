@@ -11,7 +11,9 @@ fn sum(it: impl Iterator<Item = f64>) -> f64 { it.fold(0.0, |a, b| a + b) }
 
 fn quantile(v: &[f64], q: f64) -> f64 {
     let mut v = v.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // NaN last: "unordered = equal" is not a total order, which the sort may answer with a panic. Numbers keep their order and
+    // -0 stays equal to 0, so the quantiles of numbers are unchanged (total_cmp would put -0 first).
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())));
     let x = q * (v.len() - 1) as f64;
     let i = x as usize;
     if i + 1 < v.len() { v[i] + (x - i as f64) * (v[i + 1] - v[i]) } else { v[i] }
@@ -439,4 +441,20 @@ pub fn data_qc(p: &Project, only: &str) -> R<Value> {
     o.set("weather", if only != "load" && p.wx.ghi.len() == HOURS { weather_qc(p)? } else { Value::Null });
     o.set("load", if only != "weather" && p.load_kw.len() == HOURS { load_qc(p) } else { Value::Null });
     Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantiles_sort_nan_last_and_keep_numbers_as_they_were() {
+        assert_eq!(quantile(&[3.0, 1.0, 2.0, 4.0], 0.5), 2.5);
+        assert_eq!(quantile(&[f64::NAN, 3.0, 1.0, f64::NAN, 2.0], 0.25), 2.0);   // 1, 2, 3, NaN, NaN
+        // -0 and 0 stay equal and in their order, so the sign of a zero quantile is the one of the input
+        assert!(quantile(&[-1.0, 0.0, -0.0], 1.0).is_sign_negative() && quantile(&[-1.0, -0.0, 0.0], 1.0).is_sign_positive());
+        let mut v: Vec<f64> = (0..200).map(|i| if i % 7 == 0 { f64::NAN } else { f64::from((i * 37) % 101) }).collect();
+        v.push(f64::INFINITY);
+        assert_eq!(quantile(&v, 0.0), 0.0);   // many NaN among numbers: no panic
+    }
 }

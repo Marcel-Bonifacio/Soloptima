@@ -236,3 +236,52 @@ fn years_last_twelve_months_weather_gaps_and_clock_time() {
     assert!(ck.at("report").get("missing_h", 1.0) == 0.0 && ck.at("report").get("duplicates", 1.0) == 0.0 && !ck.at("report").getb("dst_suspect", true));
     assert!(cs2.at("report").getb("dst_suspect", false) && cs2.at("report").get("duplicates", 0.0) == 1.0);
 }
+
+// Changes since version 1, outside the C++ scenarios above
+fn idx(r: &Value, k: &str, h: usize) -> f64 { r.at(k).idx(h).num(f64::NAN) }
+
+#[test]
+fn missing_data_codes_in_weather_files_are_gaps_not_values() {
+    let t25 = days_from_civil(2025, 1, 1) * 1440;
+    let wopt = r#"{"kind":"weather","time_col":0,"ghi":1,"tamb":2,"time_basis":"utc","label":"start","utc_offset":0}"#;
+    // 15 min: one -999 temperature and one -9999 GHI sample leave three quarters of their hours, which are the hours' means
+    let mut q = String::from("time,ghi,temp\n");
+    for k in 0..35040 { q += &format!("{},{},{}\n", stamp(t25 + 15 * k, 'i'), if k == 4801 { "-9999" } else { "400" }, if k == 4000 { "-999" } else { "20.5" }); }
+    let r = run(&q, wopt);
+    assert_eq!((idx(&r, "tamb", 1000), idx(&r, "ghi", 1200)), (20.5, 400.0));   // not -234.6 °C and -2200 W/m²
+    assert_eq!((r.at("report").at("missing").get("ghi", -1.0), r.at("report").get("filled_h", -1.0)), (0.0, 0.0));
+    // hourly: a few hours of -999 are missing and filled, 200 h in a row are refused as any gap over 72 h
+    let hourly = |from: i64, to: i64, code: &str| {
+        let mut w = String::from("time,ghi,temp\n");
+        for k in 0..HOURS { w += &format!("{},{},25\n", stamp(t25 + 60 * k, 'i'), if k >= from && k < to { code.to_string() } else { f6(100.0 + (k % 24) as f64) }); }
+        w
+    };
+    let f = run(&hourly(4001, 4006, "-999"), wopt);
+    assert!(f.at("report").at("missing").get("ghi", 0.0) == 5.0 && f.at("report").get("filled_h", 0.0) == 5.0);
+    assert!((4001..4006).all(|h| idx(&f, "ghi", h) == idx(&f, "ghi", h - 24)));   // over 3 h: the previous day's hours
+    let long = import_series(&hourly(3000, 3200, "-999.0"), &Value::parse(wopt).unwrap()).unwrap_err();
+    assert!(long.0.starts_with("No GHI for 200 h in a row") && long.0.contains("at most 72 h"), "{}", long.0);
+    // without a time column: a first row with -999 is data with a gap, not a header
+    let mut pos = String::new();
+    for k in 0..HOURS { pos += &format!("{},20\n", if k == 0 { "-999".to_string() } else { f6(if k % 24 > 6 && k % 24 < 18 { 600.0 } else { 0.0 }) }); }
+    let p = run(&pos, r#"{"kind":"weather","time_col":-1,"ghi":0,"tamb":1,"time_basis":"utc","utc_offset":0}"#);
+    assert!(p.at("report").get("parsed", 0.0) == 8760.0 && p.at("report").at("missing").get("ghi", 0.0) == 1.0 && idx(&p, "ghi", 0) == 0.0);
+    // a load has no such code: -999 kW stays a value (and is refused as export)
+    let neg = import_series(&hourly(10, 11, "-999").replace("time,ghi,temp", "time,kw,x"), &Value::parse(r#"{"kind":"load","time_col":0,"cols":[1],"time_basis":"utc","label":"start"}"#).unwrap());
+    assert!(neg.unwrap_err().0.contains("negative in 1 h"));
+}
+
+#[test]
+fn tab_separated_files_read_decimal_commas() {
+    let t25 = days_from_civil(2025, 1, 1) * 1440;
+    let mut tsv = String::from("Zeit\tLast (kW)\n");
+    for k in 0..HOURS { tsv += &format!("{}\t{},5\n", stamp(t25 + 60 * k, 'w'), 1000 + k); }
+    let r = run(&tsv, r#"{"kind":"load","time_col":0,"cols":[1],"time_basis":"local_standard","label":"start","utc_offset":0}"#);
+    assert_eq!(r.at("report").gets("delimiter", ""), "\t");
+    assert!((0..8760).all(|h| kw(&r, h) == 1000.5 + h as f64));
+    // a comma in a number that also has a point is not a decimal comma: the cell is not a number
+    let mut th = String::from("time\tkw\n");
+    for k in 0..HOURS { th += &format!("{}\t{}\n", stamp(t25 + 60 * k, 'w'), if k == 5 { "1,234.5".to_string() } else { "7".to_string() }); }
+    let r = run(&th, r#"{"kind":"load","time_col":0,"cols":[1],"time_basis":"local_standard","label":"start","utc_offset":0}"#);
+    assert!(r.at("report").get("n_bad", 0.0) == 1.0 && kw(&r, 5) == 7.0);
+}

@@ -32,6 +32,9 @@ fn optimum_and_battery_life_sensitivity() {
     assert!(npc(&rows[1]) <= npc(&rows[0]), "best NPC {} at life x2 above {} at life x0.5", npc(&rows[1]), npc(&rows[0]));
     let refused = parse_opt_settings(&Value::parse(r#"{"sens_var":"bess_life_scale","sens_values":[0]}"#).unwrap(), &q);
     assert!(refused.is_err(), "a battery life scale of 0 was accepted");
+    // 1e999 reads as infinity: refused with a message, not a panic while the value is printed
+    let inf = parse_opt_settings(&Value::parse(r#"{"sens_var":"pv_degradation","sens_values":[0.01,1e999]}"#).unwrap(), &q);
+    assert_eq!(inf.err().map(|e| e.0), Some("Sensitivity values must be numbers.".to_string()));
 }
 
 #[test]

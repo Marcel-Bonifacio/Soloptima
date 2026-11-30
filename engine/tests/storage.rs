@@ -223,7 +223,64 @@ fn temporary_files_older_than_a_minute_are_removed() {
     fs::File::options().write(true).open(root.join("users/x/.p.json.abc123.tmp")).unwrap().set_modified(old).unwrap();
     assert_eq!(st.remove_temp_files(), 1);
     assert!(!root.join("users/x/.p.json.abc123.tmp").exists() && root.join("users/x/.q.json.abc123.tmp").exists() && root.join("users/x/keep.json").exists());
+    // in a folder shared with other programs, only Soloptima's own leftovers in its own folders go
+    let ours = ["..soloptima-write-test.k2m9qz.tmp", "users/x/projects/.p1.json.zz9abc.tmp", "reports/.README.md.ab3def.tmp"];
+    let theirs = ["download.tmp", ".cache.tmp", "users/x/projects/report.tmp", "users/x/.p.json.toolong7.tmp", "photos/.p.json.abc123.tmp", "photos/a/b.tmp"];
+    for f in ours.iter().chain(&theirs) {
+        put(&root.join(f), "x");
+        fs::File::options().write(true).open(root.join(f)).unwrap().set_modified(old).unwrap();
+    }
+    assert_eq!(st.remove_temp_files(), 3);
+    assert!(ours.iter().all(|f| !root.join(f).exists()) && theirs.iter().all(|f| root.join(f).exists()));
     let _ = fs::remove_dir_all(&root);
+}
+
+/// A save that stopped between the project and its meta leaves a project that is still listed (and counted)
+#[test]
+fn a_project_without_its_meta_is_still_listed() {
+    let root = tmp("nometa");
+    plant(&root);
+    let st = Storage::new(&root).unwrap();
+    let a = root.join("users/alice-abc123/projects");
+    st.save_project("alice-abc123", "p7", &j(r#"{"name":"Seven"}"#), &j("{}")).unwrap();
+    fs::remove_file(a.join("p7.meta.json")).unwrap();
+    put(&a.join("p8.json"), r#"{"id":"other","name":"Not its file"}"#);   // an id that is not its file's name: left out, as metas are
+    put(&a.join("p9.json"), "{not json");
+    let list = st.list_projects("alice-abc123").unwrap();
+    let p7: Vec<&Value> = list.arr().iter().filter(|m| m.gets("id", "") == "p7").collect();
+    assert_eq!(p7.len(), 1, "{}", list.dump());
+    assert_eq!(p7[0].gets("name", ""), "Seven");
+    assert!(p7[0].gets("updated", "").ends_with('Z') && st.load_project("alice-abc123", "p7").is_ok());
+    assert!(list.arr().iter().all(|m| !["p8", "p9", "p3", "other"].contains(&m.gets("id", "").as_str())));
+    assert_eq!(list.len(), 3);   // p1, p2 and p7
+    // the next save writes the meta again, and the project is listed once
+    st.save_project("alice-abc123", "p7", &j(r#"{"name":"Seven"}"#), &j("{}")).unwrap();
+    assert_eq!(st.list_projects("alice-abc123").unwrap().arr().iter().filter(|m| m.gets("id", "") == "p7").count(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Windows: a moved data folder is stored and shown as typed (C:\...), without the \\?\ prefix canonicalize gives
+#[cfg(windows)]
+#[test]
+fn a_moved_data_folder_is_stored_without_the_verbatim_prefix() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    use soloptima_engine::storage::{read_settings, settings_json};
+    let base = tmp("verbatim");
+    let local = std::env::var_os("LOCALAPPDATA");
+    std::env::set_var("LOCALAPPDATA", base.join("local"));
+    let (from, to) = (base.join("from"), base.join("to"));
+    plant(&from);
+    let st = Storage::new(&from).unwrap();
+    let state = DataDirState::default();
+    let r = change_data_dir(&st, &state, to.to_str().unwrap(), "move").unwrap();
+    let stored = read_settings().get("data_dir").map(|v| v.str().to_string()).unwrap_or_default();
+    let shown = settings_json(&st, &state, "9.9").gets("data_dir", "");
+    if let Some(l) = local { std::env::set_var("LOCALAPPDATA", l); }
+    for p in [r.gets("data_dir", ""), stored.clone(), shown, st.root().to_string_lossy().into_owned()] {
+        assert!(!p.starts_with(r"\\?\") && Path::new(&p).join("users").is_dir(), "{p}");
+    }
+    assert_eq!(fs::canonicalize(&stored).unwrap(), fs::canonicalize(&to).unwrap());
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

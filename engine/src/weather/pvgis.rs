@@ -3,6 +3,7 @@ use super::{fail, fmt, max0, parallel_map, Pack, WeatherService, R};
 use crate::json::Value;
 use crate::model::HOURS;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 fn series_url(lat: f64, lon: f64, y0: i32, y1: i32) -> String {
     format!("https://re.jrc.ec.europa.eu/api/v5_3/seriescalc?lat={}&lon={}&startyear={y0}&endyear={y1}&angle=0&aspect=0&components=1&outputformat=json",
@@ -73,12 +74,13 @@ impl WeatherService {
     }
 
     /// Every year from y0 to y1 within the PVGIS 5.3 database (2005-2023): blocks of 4 years, 3 at a time
-    pub(crate) fn pvgis_years(&self, lat: f64, lon: f64, y0: i32, y1: i32) -> R<Value> {
+    pub(crate) fn pvgis_years(&self, lat: f64, lon: f64, y0: i32, y1: i32, cancel: &AtomicBool) -> R<Value> {
         let y0 = y0.clamp(2005, 2023);
         let y1 = y1.clamp(y0, 2023);
         if y1 == y0 { return fail("PVGIS hourly data covers 2005-2023: choose at least two years in that range."); }
         let blocks: Vec<(i32, i32)> = (y0..=y1).step_by(4).map(|y| (y, (y + 3).min(y1))).collect();
         let parts = parallel_map(blocks.len(), 3, |k| {
+            if cancel.load(Relaxed) { return fail("Cancelled."); }
             let d = Value::parse(&self.get_retry(&series_url(lat, lon, blocks[k].0, blocks[k].1))?)?;
             Ok((pvgis_split_years(self, &d, lat, lon), d.at("inputs").at("meteo_data").gets("radiation_db", "PVGIS")))
         })?;

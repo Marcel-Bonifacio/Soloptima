@@ -2,6 +2,8 @@
 use super::{fail, fmt, max0, parallel_map, Pack, WeatherService, R};
 use crate::calendar::fill_gaps;
 use crate::json::Value;
+use crate::model::HOURS;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 impl WeatherService {
     /// Last year with complete NASA POWER hourly data: its irradiance is published about three months late
@@ -35,6 +37,8 @@ impl WeatherService {
         for v in [&b, &f, &t, &w] {
             if v.len() != g.len() { return fail(format!("NASA POWER returned hourly series of different lengths for {year}.")); }
         }
+        // a short answer would be padded to a year with copies of its last day (pack): refused as PVGIS's are
+        if g.len() < HOURS { return fail(format!("NASA POWER returned {} h for {year}, less than a year: try again later or choose another year.", g.len())); }
         // the optional series: left out when missing or of another length (snowfall is published over land only)
         let (mut snow, mut rh) = (Vec::new(), Vec::new());
         if snow_rh {
@@ -63,12 +67,13 @@ impl WeatherService {
     }
 
     /// Every year from y0 to y1 from 2001 to the last complete year, one request per year, 3 at a time
-    pub(crate) fn nasa_power_years(&self, lat: f64, lon: f64, y0: i32, y1: i32) -> R<Value> {
+    pub(crate) fn nasa_power_years(&self, lat: f64, lon: f64, y0: i32, y1: i32, cancel: &AtomicBool) -> R<Value> {
         let last = self.nasa_last_year();
         let y0 = y0.clamp(2001, last);
         let y1 = y1.clamp(y0, last);
         if y1 == y0 { return fail(format!("NASA POWER hourly data covers 2001-{last}: choose at least two years in that range.")); }
         let ys = parallel_map((y1 - y0 + 1) as usize, 3, |k| {
+            if cancel.load(Relaxed) { return fail("Cancelled."); }
             let y = y0 + k as i32;
             self.nasa_power(lat, lon, y, false).or_else(|_| self.nasa_power(lat, lon, y, false).or_else(|e| fail(format!("NASA POWER {y}: {e}"))))
         })?;
