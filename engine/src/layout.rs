@@ -19,13 +19,19 @@ pub fn crown_transmission(t: f64, deciduous: bool, lat: f64) -> Vec<f64> {
     (0..12).map(|m| { let c = LEAVES_NORTH[if lat >= 0.0 { m } else { (m + 6) % 12 }]; t + (1.0 - c) * (bare - t) }).collect()
 }
 
+/// Metres per degree [of longitude, of latitude] at a latitude on the WGS84 ellipsoid, as metresPerDegree of
+/// ui/src/lib/layout/geometry.js (the two must stay the same)
+pub fn metres_per_degree(lat: f64) -> [f64; 2] {
+    let p = lat * PI / 180.0;
+    [111412.84 * p.cos() - 93.5 * (3.0 * p).cos() + 0.118 * (5.0 * p).cos(), 111132.92 - 559.82 * (2.0 * p).cos() + 1.175 * (4.0 * p).cos() - 0.0023 * (6.0 * p).cos()]
+}
+
 /// Polygons of lat/lon pairs in metres east and north of the site, on the layout tool's projection. A tree is a centre and
 /// a crown diameter, kept as a 16-sided polygon, with the light its crown passes by month and its crown shape; a building may
 /// have a pitched or other shaped roof above its walls (`height`). Unknown roof and crown names leave a flat top.
 pub fn parse_layout(ly: &Value, loc: &Location) -> SiteLayout {
     let mut s = SiteLayout::default();
-    let ky = 110574.0;
-    let kx = 111320.0 * (loc.lat * PI / 180.0).cos();
+    let [kx, ky] = metres_per_degree(loc.lat);
     let plan = |ll: &Value| -> PlanPoint { [(ll.idx(1).num(f64::NAN) - loc.lon) * kx, (ll.idx(0).num(f64::NAN) - loc.lat) * ky] };
     let ring = |lls: &Value| -> Vec<PlanPoint> { lls.arr().iter().map(plan).collect() };
     for g in ly.at("polygons").arr() {

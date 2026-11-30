@@ -5,10 +5,10 @@ import assert from 'node:assert/strict';
 import { cleanItem, cleanRemoved, orientationOf, layoutUsed, crossSlope, rectOf, rectCorners, alignedAzimuth, itemLabel, followPath, importedItems } from '../src/lib/layout/items.js';
 import { fillLayout, keepOnly, alignShift, shadeFreeGcr, tableSize, rowsOf } from '../src/lib/layout/fill.js';
 import { parseCoords, toDMS, km, wrapLon } from '../src/lib/layout/coords.js';
-import { localProjector } from '../src/lib/layout/geometry.js';
+import { localProjector, metresPerDegree } from '../src/lib/layout/geometry.js';
 
 // a 200 x 150 m PV area near the equator, from local metres
-const lat0 = -8.5, lon0 = 115.2, ky = 110574, kx = 111320 * Math.cos(lat0 * Math.PI / 180);
+const lat0 = -8.5, lon0 = 115.2, [kx, ky] = metresPerDegree(lat0);
 const ll = ([x, y]) => [lat0 + y / ky, lon0 + x / kx];
 const rect = (x0, y0, x1, y1) => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(ll);
 const project = (polygons, extra = {}) => ({

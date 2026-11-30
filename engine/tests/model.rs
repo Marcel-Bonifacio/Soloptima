@@ -212,7 +212,10 @@ fn layout_of_a_project_file() {
         {"type":"obstacle","kind":"tree","center":[-8.4985,115.2],"diameter":6,"height":9}],
         "result":{"tables":[[[-8.5,115.2],[-8.5,115.2001],[-8.49997,115.2001],[-8.49997,115.2]]]}}}"#);
     let (a, tree) = (&f.layout.areas[0], &f.layout.obstacles[1]);
-    assert!(f.layout.areas.len() == 1 && a.base == 6.0 && a.tilt == 15.0 && (a.pts[2][1] - 110.574).abs() < 1e-6);
+    assert!(f.layout.areas.len() == 1 && a.base == 6.0 && a.tilt == 15.0 && (a.pts[2][1] - 110.5985).abs() < 1e-4);   // WGS84 at 8.5 deg S
+    // metres per degree of longitude and latitude: the equatorial values at 0, 68.68 and 111.27 km at 52 deg (as tests/layout_geometry.test.js)
+    let (k0, k52) = (soloptima_engine::layout::metres_per_degree(0.0), soloptima_engine::layout::metres_per_degree(52.0));
+    assert!((k0[0] - 111319.458).abs() < 1e-6 && (k0[1] - 110574.2727).abs() < 1e-6 && (k52[0] - 68677.99).abs() < 0.01 && (k52[1] - 111267.31).abs() < 0.01, "{k0:?} {k52:?}");
     assert!(f.layout.obstacles.len() == 2 && f.layout.obstacles[0].height == 12.0 && tree.pts.len() == 16 && f.layout.tables.len() == 1);
     let d = ((tree.pts[0][0] - tree.pts[8][0]).powi(2) + (tree.pts[0][1] - tree.pts[8][1]).powi(2)).sqrt();
     assert!((d - 6.0).abs() < 1e-9);
