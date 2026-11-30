@@ -6,9 +6,9 @@ import { roofOf, roofFaces, wallTop, roofArrays, capProfile, ellipseFit, ROOFS }
 import { sceneOf, meshOf } from '../src/lib/layout/scene.js';
 import { defaultRidge } from '../src/lib/layout/transform.js';
 import { cleanItem, roundCorners, roundDiameter } from '../src/lib/layout/items.js';
-import { localProjector } from '../src/lib/layout/geometry.js';
+import { localProjector, metresPerDegree } from '../src/lib/layout/geometry.js';
 
-const lat0 = -8.5, lon0 = 115.2, ky = 110574, kx = 111320 * Math.cos(lat0 * Math.PI / 180);
+const lat0 = -8.5, lon0 = 115.2, [kx, ky] = metresPerDegree(lat0);
 const ll = ([x, y]) => [lat0 + y / ky, lon0 + x / kx];
 const rect = (x0, y0, x1, y1) => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(ll);
 const near = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol;

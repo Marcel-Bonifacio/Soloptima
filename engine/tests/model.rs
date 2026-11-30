@@ -180,6 +180,20 @@ fn irradiance_and_further_pv_inputs_invalid_accepted_or_valid_refused() {
         && bad(&|x| { x.pv.bifaciality = 0.7; x.pv.gcr = 1.2; }) && !bad(&|x| x.pv.gcr = 1.2));
     assert!(bad(&|x| { x.pv.inverter_model = "curve".into(); x.pv.inverter_eff_max = 0.98; }) && bad(&|x| x.pv.horizon = vec![1.0, 2.0, 3.0])
         && bad(&|x| x.pv.iam_model = "fresnel".into()) && bad(&|x| x.pv.snow_monthly = vec![10.0; 12]) && !bad(&|x| x.pv.horizon = vec![5.0; 48]));
+    let curve = |m: f64| move |x: &mut Project| { x.pv.inverter_model = "curve".into(); x.pv.inverter_eff = 0.98; x.pv.inverter_eff_max = m; };
+    assert!(bad(&curve(1.0)) && !bad(&curve(0.99)) && !bad(&|x| x.pv.inverter_eff_max = 1.0), "a 100 % peak leaves the curve 0/0");
+}
+
+#[test]
+fn pv_scalars_out_of_range_refused() {
+    let bad = |f: &dyn Fn(&mut Project)| { let mut p = base(); f(&mut p); !valid(&p) };
+    let tracker = |a: f64| move |x: &mut Project| { x.pv.mount = "tracker".into(); x.pv.tracker_max_angle = a; };
+    assert!(bad(&tracker(-10.0)) && bad(&tracker(95.0)) && !bad(&tracker(60.0)) && !bad(&|x| x.pv.tracker_max_angle = -10.0), "tracker rotation");
+    assert!(bad(&|x| x.pv.tilt = -5.0) && bad(&|x| x.pv.tilt = 91.0) && !bad(&|x| x.pv.tilt = 90.0) && bad(&|x| x.pv.tilt = f64::NAN));
+    assert!(bad(&|x| x.pv.module_eff = 0.0) && bad(&|x| x.pv.module_eff = 1.0) && bad(&|x| x.pv.soiling = -0.01) && bad(&|x| x.pv.soiling = 1.0)
+        && bad(&|x| x.pv.albedo = 1.2) && bad(&|x| x.pv.albedo = -0.1) && !bad(&|x| x.pv.albedo = 1.0));
+    assert!(bad(&|x| x.pv.availability = 0.0) && bad(&|x| x.pv.availability = 1.01) && !bad(&|x| x.pv.availability = 1.0)
+        && bad(&|x| x.pv.ac_losses = 1.0) && bad(&|x| x.pv.ac_losses = -0.01) && bad(&|x| x.pv.inverter_eff = 0.0) && bad(&|x| x.pv.inverter_eff = 1.05));
 }
 
 #[test]
@@ -208,7 +222,10 @@ fn layout_of_a_project_file() {
         {"type":"obstacle","kind":"tree","center":[-8.4985,115.2],"diameter":6,"height":9}],
         "result":{"tables":[[[-8.5,115.2],[-8.5,115.2001],[-8.49997,115.2001],[-8.49997,115.2]]]}}}"#);
     let (a, tree) = (&f.layout.areas[0], &f.layout.obstacles[1]);
-    assert!(f.layout.areas.len() == 1 && a.base == 6.0 && a.tilt == 15.0 && (a.pts[2][1] - 110.574).abs() < 1e-6);
+    assert!(f.layout.areas.len() == 1 && a.base == 6.0 && a.tilt == 15.0 && (a.pts[2][1] - 110.5985).abs() < 1e-4);   // WGS84 at 8.5 deg S
+    // metres per degree of longitude and latitude: the equatorial values at 0, 68.68 and 111.27 km at 52 deg (as tests/layout_geometry.test.js)
+    let (k0, k52) = (soloptima_engine::layout::metres_per_degree(0.0), soloptima_engine::layout::metres_per_degree(52.0));
+    assert!((k0[0] - 111319.458).abs() < 1e-6 && (k0[1] - 110574.2727).abs() < 1e-6 && (k52[0] - 68677.99).abs() < 0.01 && (k52[1] - 111267.31).abs() < 0.01, "{k0:?} {k52:?}");
     assert!(f.layout.obstacles.len() == 2 && f.layout.obstacles[0].height == 12.0 && tree.pts.len() == 16 && f.layout.tables.len() == 1);
     let d = ((tree.pts[0][0] - tree.pts[8][0]).powi(2) + (tree.pts[0][1] - tree.pts[8][1]).powi(2)).sqrt();
     assert!((d - 6.0).abs() < 1e-9);

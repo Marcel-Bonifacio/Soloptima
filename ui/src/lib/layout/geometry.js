@@ -3,8 +3,14 @@
 // frame (x east, y north) unless a function says [lat, lon].
 const pathLength = (pts) => { const pr = localProjector(pts), m = pts.map(pr.fwd); return m.slice(1).reduce((a, p, i) => a + Math.hypot(p[0] - m[i][0], p[1] - m[i][1]), 0); };
 
+// Metres per degree [of longitude, of latitude] at a latitude on the WGS84 ellipsoid (the series of engine/src/layout.rs,
+// metres_per_degree; the two must stay the same)
+function metresPerDegree(lat) {
+  const p = lat * Math.PI / 180;
+  return [111412.84 * Math.cos(p) - 93.5 * Math.cos(3 * p) + 0.118 * Math.cos(5 * p), 111132.92 - 559.82 * Math.cos(2 * p) + 1.175 * Math.cos(4 * p) - 0.0023 * Math.cos(6 * p)];
+}
 function projector(lat0, lon0) {
-  const ky = 110574, kx = 111320 * Math.cos(lat0 * Math.PI / 180);
+  const [kx, ky] = metresPerDegree(lat0);
   return { fwd: ([la, lo]) => [(lo - lon0) * kx, (la - lat0) * ky], inv: ([x, y]) => [lat0 + y / ky, lon0 + x / kx] };
 }
 function inPoly(pt, poly) {
@@ -102,7 +108,8 @@ function fillArea(lay, site, X, C, g, dv, shift = 0, lens = null) {
       if (u + along > umax - setback + 1e-6) continue;
       const corners = [[u, v], [u + along, v], [u + along, v + unit], [u, v + unit]].map(toXY);
       const probes = corners.concat([toXY([u + along / 2, v + unit / 2]), toXY([u + along / 2, v]), toXY([u + along / 2, v + unit])]);
-      const ok = probes.every((p) => inPoly(p, site)) && !edgesCross(corners, site) && (setback <= 0 || corners.every((p) => distToEdges(p, site) >= setback - 1e-6)) &&
+      // the setback both ways: a table corner from the area's edges and an area corner pointing at a table's long edge
+      const ok = probes.every((p) => inPoly(p, site)) && !edgesCross(corners, site) && (setback <= 0 || !closerThan(corners, site, setback - 1e-6)) &&
                  !inRow.some((i) => xb[i][0] <= u + along && xb[i][2] >= u &&
                                     (probes.some((p) => inPoly(p, X[i])) || X[i].some((q) => inPoly(q, corners)) || edgesCross(corners, X[i]) ||
                                      (C[i] > 0 && closerThan(corners, X[i], C[i]))));
@@ -133,4 +140,4 @@ const area2 = (q) => q.reduce((s, p, i) => { const n = q[(i + 1) % q.length]; re
 const norm360 = (a) => ((a % 360) + 360) % 360;
 const azOff = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
 
-export { area2, centroid, norm360, azOff, polyArea, areaLatLng, projector, inPoly, distToEdges, edgesCross, localProjector, boxOf, footprint, stripOf, blockedOf, closerThan, pathLength, gridOf, fillArea };
+export { area2, centroid, norm360, azOff, polyArea, areaLatLng, metresPerDegree, projector, inPoly, distToEdges, edgesCross, localProjector, boxOf, footprint, stripOf, blockedOf, closerThan, pathLength, gridOf, fillArea };

@@ -1,12 +1,13 @@
 // The site and PV layout of the report: the drawn areas in a local metric frame, the workbook's Layout sheet, and the satellite
 // image of the frame. Pure functions of the project (`P`) and the layout helpers handed over by the old Site & layout page.
 import { fmtNum } from '../format.js';
+import { metresPerDegree } from '../layout/geometry.js';
 
 export const MAX_LAYOUT_TABLES = 30000;   // the layout keeps and draws at most this many PV tables
 export const w180 = (lo) => ((((lo + 180) % 360) + 360) % 360) - 180;   // longitude in [-180, 180)
 export const coord = (lat, lon) => `${(+lat).toFixed(6)}, ${w180(+lon).toFixed(6)}`;
 const finite = (q) => Array.isArray(q) && q.length === 2 && Number.isFinite(+q[0]) && Number.isFinite(+q[1]);
-export const kmBetween = (a1, o1, a2, o2) => Math.hypot(w180(o2 - o1) * 111.32 * Math.cos(((a1 + a2) / 2) * Math.PI / 180), (a2 - a1) * 110.574);
+export const kmBetween = (a1, o1, a2, o2) => { const [kx, ky] = metresPerDegree((a1 + a2) / 2); return Math.hypot(w180(o2 - o1) * kx, (a2 - a1) * ky) / 1000; };
 export const layoutResult = (P) => (P.layout && P.layout.result && typeof P.layout.result === 'object' ? P.layout.result : null);
 
 // null when no PV area or exclusion zone is drawn
@@ -25,15 +26,15 @@ export function layoutGeom(P, footprint) {
   const sites = polys.filter((p) => p.type === 'site'), excls = polys.filter((p) => p.type === 'exclusion');
   const buildings = polys.filter((p) => p.type === 'building'), trees = polys.filter((p) => p.type === 'tree');
   const osm = raw.some((p) => p.source === 'osm');
-  const site = [+P.location.lat, uw(+P.location.lon)], ky = 110574;
+  const site = [+P.location.lat, uw(+P.location.lon)];
   let la0 = Infinity, la1 = -Infinity, lo0 = Infinity, lo1 = -Infinity;
   const grow = (/** @type {number[]} */ [x, y]) => { la0 = Math.min(la0, x); la1 = Math.max(la1, x); lo0 = Math.min(lo0, y); lo1 = Math.max(lo1, y); };
   polys.forEach((p) => p.latlngs.forEach(grow)); tables.forEach((t) => t.forEach(grow));
   // the site marker joins the frame unless it lies far outside the drawn areas
-  const k0 = 111320 * Math.cos(((la0 + la1) / 2) * Math.PI / 180), diag = Math.hypot((lo1 - lo0) * k0, (la1 - la0) * ky);
-  const away = Math.hypot(Math.max(lo0 - site[1], 0, site[1] - lo1) * k0, Math.max(la0 - site[0], 0, site[0] - la1) * ky) > Math.max(0.5 * diag, 200);
+  const [k0, k1] = metresPerDegree((la0 + la1) / 2), diag = Math.hypot((lo1 - lo0) * k0, (la1 - la0) * k1);
+  const away = Math.hypot(Math.max(lo0 - site[1], 0, site[1] - lo1) * k0, Math.max(la0 - site[0], 0, site[0] - la1) * k1) > Math.max(0.5 * diag, 200);
   if (!away) grow(site);
-  const kx = 111320 * Math.cos(((la0 + la1) / 2) * Math.PI / 180);
+  const [kx, ky] = metresPerDegree((la0 + la1) / 2);
   // 8 % margin, at least 40 m, so the areas do not touch the frame
   const padLat = Math.max((la1 - la0) * 0.08, 40 / ky), padLon = Math.max((lo1 - lo0) * 0.08, 40 / kx);
   la0 -= padLat; la1 += padLat; lo0 -= padLon; lo1 += padLon;

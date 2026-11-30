@@ -1,7 +1,7 @@
 //! The roof shapes past gable, hip and shed in the near shading: parapet, mansard, gambrel, pyramid, butterfly, sawtooth,
 //! barrel vault, cone and dome. Each is checked against the elevation worked out by hand at a point next to it, against a
 //! brute-force scan of its height, and through the layout fields and their checks.
-use soloptima_engine::layout::parse_layout;
+use soloptima_engine::layout::{metres_per_degree, parse_layout};
 use soloptima_engine::shading::{cap_profile, ellipse_fit, near_bin, near_horizon, object_height, NearShading, ShadePoint};
 use soloptima_engine::*;
 
@@ -217,10 +217,10 @@ fn random_shapes_never_break() {
 #[test]
 fn shape_fields() {
     let loc = Location { lat: -8.0, lon: 115.0, ..Default::default() };
-    let kx = 111320.0 * (loc.lat * D2R).cos();
+    let [kx, ky] = metres_per_degree(loc.lat);
     let ring = || {
         let mut a = Value::array();
-        for q in square() { let mut p = Value::array(); p.push(q[1] / 110574.0 + loc.lat); p.push(q[0] / kx + loc.lon); a.push(p); }
+        for q in square() { let mut p = Value::array(); p.push(q[1] / ky + loc.lat); p.push(q[0] / kx + loc.lon); a.push(p); }
         a
     };
     let text = r#"{"polygons": [

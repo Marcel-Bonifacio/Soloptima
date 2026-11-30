@@ -56,7 +56,9 @@ fn simulate_matches_cpp() {
         let s = Sizing { pv_kwp: z[0], bess_kwh: z[1], bess_kw: z[2], wind_units: z[3], gen_units: None };
         // The Rust PV model (and wind) must give the C++ profiles to the bit, and the simulation runs on its output
         let pv = compute_pv_profile(&p).unwrap().ac_per_kwp;
-        assert!(pv == pvs[c.get("pv", 0.0) as usize], "{name}: PV profile differs from the C++ engine");
+        if pv != pvs[c.get("pv", 0.0) as usize] {
+            if bless::on() { upd.push((format!("pv_profiles/{}", c.get("pv", 0.0) as usize), pv.clone().into())); } else { panic!("{name}: PV profile differs from the C++ engine"); }
+        }
         let wind = if c.at("wind").is_null() { vec![] } else { wind_per_turbine(&p).unwrap() };
         if !c.at("wind").is_null() && wind != winds[c.get("wind", 0.0) as usize] {
             if bless::on() { upd.push((format!("wind_profiles/{}", c.get("wind", 0.0) as usize), wind.clone().into())); } else { panic!("{name}: wind profile differs"); }

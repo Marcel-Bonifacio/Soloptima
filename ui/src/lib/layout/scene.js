@@ -129,7 +129,10 @@ export function sceneOf(P, B = null, { skip = -1, only = -1, pr: pr0 = null } = 
     if (!on) return;
     const g = s ? ground[a] : null, o = s ? orient[a] : flat;
     const hh = s && s.h0 != null ? +s.h0 : h0, gz = (p) => (g ? g.base + g.z(p) : 0);
-    const z0 = gz(mid) + hh, rise = tracker ? 0 : (slant / 2) * Math.sin((o.tilt || 0) * R);
+    // a canopy (a carport, a roof face) is one plane at its tilt through the area's centre, as the carport beams below: each row
+    // lower by its way along the facing azimuth from the centre, whatever the ground slope (on a roof capped at 45°)
+    const w = o.canopy ? ((m) => (mid[0] - m[0]) * Math.sin(o.azimuth * R) + (mid[1] - m[1]) * Math.cos(o.azimuth * R))(centroid(g.m)) : 0;
+    const z0 = (o.canopy ? g.base - w * Math.tan((o.tilt || 0) * R) : gz(mid)) + hh, rise = tracker ? 0 : (slant / 2) * Math.sin((o.tilt || 0) * R);
     faces.push({ pts: [[...c[0], z0 + rise], [...c[1], z0 + rise], [...c[2], z0 - rise], [...c[3], z0 - rise]], kind: 'table', it: s ? siteIdx[a] : -1,
                  uv: [[0, nUp], [nOf(i), nUp], [nOf(i), 0], [0, 0]], i });
     if (s && (s.rooftop || s.carport)) return;

@@ -71,11 +71,13 @@ fn with_tower(a: &Project) -> Project {
     ob.layout.obstacles = vec![Obstacle { height: 20.0, pts: vec![[40.0, -30.0], [60.0, -30.0], [60.0, 30.0], [40.0, 30.0]], ..Default::default() }];
     ob
 }
-fn yield_az(az: f64, tilt: f64, ratio: f64) -> f64 {
+fn yield_az(az: f64, tilt: f64, ratio: f64) -> f64 { yield_az_gcr(az, tilt, ratio, PVParams::default().gcr) }
+fn yield_az_gcr(az: f64, tilt: f64, ratio: f64, gcr: f64) -> f64 {
     let mut b = make_project(-2.5, 115.5);
     b.pv.azimuth = az;
     b.pv.tilt = tilt;
     b.pv.dc_ac_ratio = ratio;
+    b.pv.gcr = gcr;
     yield_of(&b)
 }
 
@@ -102,9 +104,32 @@ fn objects_shade_the_tables() {
 }
 
 #[test]
+fn east_west_pairs_shaded_at_their_real_spacing() {
+    // GCR 0.8 at 10 deg: same-facing planes of east-west pairs stand 2.5 slants apart, so a face is shaded only below a profile
+    // angle of 6.5 deg. With the sun at least 20 deg high (all else dark) row shading takes nothing from them, while rows of one
+    // orientation at that GCR (1.25 slants apart, shaded below 33 deg) lose beam.
+    let mut a = four_tables();
+    a.pv.gcr = 0.8;
+    for i in 0..HOURS { if 90.0 - solar::sun_at(&a, i).zenith_deg < 20.0 { a.wx.ghi[i] = 0.0; } }
+    let shaded = |mut q: Project, rows: bool| { q.pv.row_shading = rows; yield_of(&q) };
+    let mut ew = a.clone();
+    ew.layout.areas[0].tilt = 10.0;
+    ew.layout.areas[0].azimuth = 90.0;
+    ew.layout.areas[0].east_west = true;
+    assert_eq!(shaded(ew.clone(), true), shaded(ew, false), "east-west pairs at GCR 0.8 shaded with the sun above 20 deg");
+    let mut east = a;
+    east.pv.tilt = 10.0;
+    east.pv.azimuth = 90.0;
+    east.pv.azimuth_auto = false;
+    let (y_rows, y_open) = (shaded(east.clone(), true), shaded(east, false));
+    assert!(y_rows < y_open - 0.5, "rows of one orientation at GCR 0.8: {y_rows} vs {y_open} unshaded");
+}
+
+#[test]
 fn areas_with_their_own_orientation() {
-    // The project's own values change nothing; east-west tables without clipping give the mean of the two orientations, with
-    // clipping at least that (the inverter clips their sum); without tables the areas' plan areas set the shares.
+    // The project's own values change nothing; east-west tables without clipping give the mean of the two orientations, each
+    // at half the GCR (the pairs stand at twice the pitch), with clipping at least that (the inverter clips their sum); without
+    // tables the areas' plan areas set the shares.
     let a = four_tables();
     let open = yield_of(&a);
     let mut same = a.clone();
@@ -114,9 +139,10 @@ fn areas_with_their_own_orientation() {
     let mut ew = a.clone();
     ew.layout.areas[0].azimuth = 90.0;
     ew.layout.areas[0].east_west = true;
-    let (y_ew, y_mean) = (yield_of(&ew), (yield_az(90.0, 10.0, 1.0) + yield_az(270.0, 10.0, 1.0)) / 2.0);
+    let half = a.pv.gcr / 2.0;
+    let (y_ew, y_mean) = (yield_of(&ew), (yield_az_gcr(90.0, 10.0, 1.0, half) + yield_az_gcr(270.0, 10.0, 1.0, half)) / 2.0);
     ew.pv.dc_ac_ratio = 1.6;
-    let (y_ew_clip, y_mean_clip) = (yield_of(&ew), (yield_az(90.0, 10.0, 1.6) + yield_az(270.0, 10.0, 1.6)) / 2.0);
+    let (y_ew_clip, y_mean_clip) = (yield_of(&ew), (yield_az_gcr(90.0, 10.0, 1.6, half) + yield_az_gcr(270.0, 10.0, 1.6, half)) / 2.0);
     assert!((y_ew / y_mean - 1.0).abs() < 1e-9 && y_ew_clip >= y_mean_clip - 1e-9, "east-west {y_ew} vs {y_mean}, clipped {y_ew_clip} vs {y_mean_clip}");
 
     // A canopy area is one plane of tables: no row shading and no rear side. Where rows shade each other it yields more than
@@ -219,4 +245,52 @@ fn short_tables_weigh_by_their_modules() {
     assert!(bad(vec![24, 24, 6]) && bad(vec![24, 24, 6, 0]) && !bad(vec![24, 24, 6, 6]), "modules per table checks");
     let p = project_from_text(r#"{"location":{"lat":-8.5,"lon":115.2},"layout":{"modules_per_table":4,"result":{"tables":[],"table_modules":[4,2,5,0.4]}}}"#).unwrap();
     assert_eq!(p.layout.table_modules, vec![4, 2, 0, 0], "counts out of 1 to modules_per_table are marked");
+}
+
+#[test]
+fn canopy_rows_on_one_plane_and_low_tables_above_the_roof() {
+    // Shade points of the tables, with a tree far off so that near shading runs. A canopy facing north at 20 deg: each row
+    // lower by its way north of the area's centre times tan 20, as one plane (not every row at the centre height).
+    let mut a = make_project(-2.5, 115.5);
+    a.layout.obstacles = vec![Obstacle { height: 5.0, pts: vec![[500.0, 500.0], [502.0, 500.0], [502.0, 502.0], [500.0, 502.0]], ..Default::default() }];
+    a.layout.areas.push(LayoutArea { canopy: true, tilt: 20.0, azimuth: 0.0, h0: 3.0, ..area(&[[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]]) });
+    a.layout.tables = vec![[[-8.0, 2.0], [8.0, 2.0], [8.0, 6.0], [-8.0, 6.0]], [[-8.0, -6.0], [8.0, -6.0], [8.0, -2.0], [-8.0, -2.0]]];
+    let mean_z = |q: &Project, t: i32| {
+        let g = array_groups(q).unwrap();
+        let z: Vec<f64> = g[0].near.as_ref().unwrap().points().iter().filter(|p| p.table == t).map(|p| p.z).collect();
+        z.iter().sum::<f64>() / z.len() as f64
+    };
+    let (north, south) = (mean_z(&a, 0), mean_z(&a, 1));
+    assert!((north - (3.0 - 4.0 * (20.0 * D2R).tan())).abs() < 1e-9 && (south - (3.0 + 4.0 * (20.0 * D2R).tan())).abs() < 1e-9, "canopy rows at {north} and {south}");
+    // A 60 deg roof face (solids.js caps its slope at 45): its tables flush on the true plane, 0.15 m up, every point of them
+    let mut steep = a.clone();
+    steep.pv.row_width = 8.0;   // tables 4 m deep on the plan at 60 deg
+    steep.layout.areas[0] = LayoutArea { base: 6.0, canopy: true, tilt: 60.0, azimuth: 0.0, slope: 45.0, slope_azimuth: 0.0, h0: 0.15, ..area(&[[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]]) };
+    let g = array_groups(&steep).unwrap();
+    let off = g[0].near.as_ref().unwrap().points().iter().map(|p| (p.z - (6.15 - p.y * (60.0 * D2R).tan())).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-9, "tables off the 60 deg roof plane by {off} m");
+    // Rows on a 6 m roof 0.2 m up at 30 deg: the lower half of each table would lie inside the building; it stays 5 cm above the roof
+    let mut roof = a.clone();
+    roof.layout.areas[0] = LayoutArea { base: 6.0, tilt: 30.0, azimuth: 0.0, h0: 0.2, ..area(&[[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]]) };
+    let g = array_groups(&roof).unwrap();
+    let z: Vec<f64> = g[0].near.as_ref().unwrap().points().iter().map(|p| p.z).collect();
+    let low = z.iter().fold(f64::INFINITY, |m, &x| m.min(x));
+    assert!((low - 6.05).abs() < 1e-12 && z.iter().any(|&x| x > 6.2), "lowest point {low} on the roof");
+}
+
+#[test]
+fn electrical_near_shading_weighs_tables_by_their_modules() {
+    // A full table of 24 modules in the open and a table of 6 behind a tall wall to its east: with the sun low in the east the
+    // short one is dark and the array keeps 24 of its 30 modules (the points of the linear model, spread by area, agree). The
+    // electrical model keeps its cells in single precision.
+    let mut a = make_project(-2.5, 115.5);
+    a.layout.areas.push(area(&[[-40.0, -40.0], [40.0, -40.0], [40.0, 40.0], [-40.0, 40.0]]));
+    a.layout.tables = vec![[[-30.0, 20.0], [-10.0, 20.0], [-10.0, 24.0], [-30.0, 24.0]], [[10.0, -20.0], [15.0, -20.0], [15.0, -16.0], [10.0, -16.0]]];
+    a.layout.obstacles = vec![Obstacle { height: 50.0, pts: vec![[16.0, -25.0], [18.0, -25.0], [18.0, -15.0], [16.0, -15.0]], ..Default::default() }];
+    let lit = |q: &Project, model: &str| { let mut q = q.clone(); q.pv.near_model = model.into(); array_groups(&q).unwrap()[0].near.as_ref().unwrap().lit(90.0, 30.0, 0) };
+    let equal = lit(&a, "bypass");
+    a.layout.table_modules = vec![24, 6];
+    let (linear, bypass, string) = (lit(&a, "linear"), lit(&a, "bypass"), lit(&a, "string"));
+    assert!((equal - 0.5).abs() < 1e-6 && (bypass - 0.8).abs() < 1e-6 && (string - 0.8).abs() < 1e-6 && (linear - 0.8).abs() < 0.02,
+            "full tables {equal}, 24 + 6 modules: bypass {bypass}, string {string}, linear {linear}");
 }
