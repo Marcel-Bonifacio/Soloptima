@@ -85,8 +85,10 @@ fn member<'a>(v: &'a mut Value, k: &str) -> &'a mut Value {
 /// Voltage drop of a circuit (per unit of its voltage) over length l on a cable with `runs` in parallel
 fn vdrop(c: &Value, l: f64, cab: &Value, runs: f64) -> f64 {
     let (r, x, pf) = (r_hot(cab), or(cab, "x", 0.0) / 1000.0, or(c, "pf", 1.0));
-    let (i, v) = (n(c, "I"), n(c, "V"));
-    let dv = if c.at("kind").str() == "dc" { 2.0 * i * r * l / runs / v } else { SQ3 * i * (r * pf + x * (1.0 - pf * pf).sqrt()) * l / runs / v };
+    let dc = c.at("kind").str() == "dc";
+    // a string drops at its operating current (Imp); 1.25 × Isc is for the current rating only
+    let (i, v) = (if dc { or(c, "Iop", n(c, "I")) } else { n(c, "I") }, n(c, "V"));
+    let dv = if dc { 2.0 * i * r * l / runs / v } else { SQ3 * i * (r * pf + x * (1.0 - pf * pf).sqrt()) * l / runs / v };
     dv * or(c, "dvF", 1.0)
 }
 /// The member holding the voltage-drop limit (%) of a cable class
@@ -113,7 +115,10 @@ fn profiles(p: &Value, pvr: &Value, sim: &Value) -> Profiles {
     let pb = jmax(1.0, n(bess, "power_kw"));
     let bess = h.map(|h| {
         let (pvb, gb, wind) = (vals(h.at("pv_to_bess")), vals(h.at("gen_to_bess")), t(h, "wind_to_bess").then(|| vals(h.at("wind_to_bess"))));
-        vals(h.at("bess_dis")).iter().enumerate().map(|(t, d)| (d + ix(&pvb, t) + wind.as_ref().map_or(0.0, |w| ix(w, t)) + ix(&gb, t)) / pb).collect()
+        // charging from the grid passes the same cables and transformers, and the throughput the loss is shared over has it
+        let grid = t(h, "grid_to_bess").then(|| vals(h.at("grid_to_bess")));
+        vals(h.at("bess_dis")).iter().enumerate()
+            .map(|(t, d)| (d + ix(&pvb, t) + wind.as_ref().map_or(0.0, |w| ix(w, t)) + ix(&gb, t) + grid.as_ref().map_or(0.0, |g| ix(g, t))) / pb).collect()
     });
     let gen_u = h.map(|h| vals(h.at("gen_units")));
     let gen_lf = h.map(|h| {
@@ -273,7 +278,11 @@ pub fn compute_design(r: &Req) -> Value {
         let n_strings = jmax(1.0, jround(n_mod_target / ns));
         let kwp = n_strings * ns * n(pv, "pmax") / 1000.0;
         let pac = n(inv, "pac_kw");
-        let n_inv = jmax(1.0, (kwp / n(ppv, "dc_ac_ratio") / pac).ceil());
+        // Apply losses writes the built ratio back to 3 decimals, so the count it gives back can sit just above the whole
+        // number it came from; a count within that rounding is the whole number, else every Apply added an inverter
+        let dcac = n(ppv, "dc_ac_ratio");
+        let tol = if dcac > 0.0 { 1e-3 / dcac } else { 0.0 };
+        let n_inv = jmax(1.0, (kwp / dcac / pac * (1.0 - tol)).ceil());
         let spi = n_strings / n_inv;
         let spm = (spi / jmax(1.0, n(inv, "n_mppt"))).ceil();
         let i_mppt = spm * n(pv, "isc") * 1.25;
@@ -382,9 +391,12 @@ pub fn compute_design(r: &Req) -> Value {
             ("V", raw(sinv, "vac")), ("I", (pac * 1000.0 / (SQ3 * vac)).into()), ("count", raw(s, "nInv")), ("pu", series(&prof.pv)), ("cls", "lv".into())]));
         if tn(n_feed) {
             let (loss_f, dv_f) = dist(jround(tr_per_feed));
+            // the cable is rated for the inverters its transformers can take; it loses energy on the inverters built, the
+            // AC rating the per-unit profile is of
+            let i_built = n(s, "nInv") / n_feed * pac * 1000.0 / (SQ3 * v_mv);
             def.push(obj(vec![("key", "mv_pv".into()), ("name", format!("PV MV collector feeder ({} transformers each)", fmt_num(tr_per_feed, 1)).into()),
-                ("kind", "ac".into()), ("V", v_mv.into()), ("I", (tr_per_feed * inv_per_tr * pac * 1000.0 / (SQ3 * v_mv)).into()), ("count", n_feed.into()),
-                ("pu", series(&prof.pv)), ("cls", "mv".into()), ("lossF", loss_f.into()), ("dvF", dv_f.into())]));
+                ("kind", "ac".into()), ("V", v_mv.into()), ("I", (tr_per_feed * inv_per_tr * pac * 1000.0 / (SQ3 * v_mv)).into()), ("Iop", i_built.into()),
+                ("count", n_feed.into()), ("pu", series(&prof.pv)), ("cls", "mv".into()), ("lossF", loss_f.into()), ("dvF", dv_f.into())]));
         }
     }
     if has_b {
@@ -434,6 +446,17 @@ pub fn compute_design(r: &Req) -> Value {
             r.set("Lmax", raw(m, "max"));
             r.set("lenFrom", raw(m, "from"));
         }
+        // A feeder of several stations measured on the layout: the layout gives each station's run to the substation, and the
+        // distributed-load factor takes the stations spread evenly along the feeder, so the feeder is as long as its farthest
+        // station's run, not the average one. With one feeder that is the longest run; with several, which stations share a
+        // feeder is not known: the average run × 2k / (k + 1) (k stations spread evenly have a mean run of (k + 1) / 2k of the
+        // length), at most the longest. The losses and the cost take it; the drops stay on the average and longest runs.
+        let l_feed = m.filter(|_| or(&c, "dvF", 1.0) < 1.0).map(|m| {
+            let lm = n(m, "max");
+            if n(&c, "count") <= 1.0 { lm } else { (l / n(&c, "dvF")).min(lm) }
+        });
+        let l_run = l_feed.unwrap_or(l);
+        if let Some(lf) = l_feed { r.set("Lfeed", lf); }
         if truthy(cab) {
             let rr = r_hot(cab);
             let i = n(&c, "I");
@@ -450,7 +473,7 @@ pub fn compute_design(r: &Req) -> Value {
             }
             let i_loss = or(&c, "Iop", i);
             let dc = c.at("kind").str() == "dc";
-            let ploss = (if dc { 2.0 } else { 3.0 }) * i_loss * i_loss * rr * l / runs * or(&c, "lossF", 1.0) / 1000.0;   // kW per circuit at rated
+            let ploss = (if dc { 2.0 } else { 3.0 }) * i_loss * i_loss * rr * l_run / runs * or(&c, "lossF", 1.0) / 1000.0;   // kW per circuit at rated
             r.set("ploss", ploss);
             // annual energy: rated loss × Σ (per-unit current)² for each circuit
             if t(&c, "gen") {
@@ -471,7 +494,7 @@ pub fn compute_design(r: &Req) -> Value {
                 r.set("annual", if t(&c, "pu") { Value::Num(ploss * n(&c, "count") * sum_sq(&vals(c.at("pu")))) } else { Value::Null });
             }
             let cores = if dc { 2.0 } else if n(cab, "cores") >= 3.0 { 1.0 } else { 3.0 };
-            r.set("cost", or(cab, "price", 0.0) * l * runs * cores * n(&c, "count"));
+            r.set("cost", or(cab, "price", 0.0) * l_run * runs * cores * n(&c, "count"));
             let lim_k = dv_key(c.at("cls").str());
             let (lim, lim_t) = (n(e, lim_k), text(field(e, lim_k)));
             r.set("lim", raw(e, lim_k));

@@ -51,7 +51,11 @@ test('chart definitions: series that exist only with wind or auxiliaries appear 
   assert.equal(monthlyChart(sim, col).traces.length, 5);
   const w = { ...sim, result: { ...sim.result, years: [year(1, { wind_avail: 5, aux: 20 })] } };
   assert.equal(mixChart(w, col).traces[0].y.length, 7);
-  assert.equal(cashChart(sim, 'USD', col).traces.length, 6);
+  // the bars add up to the year's total cost: carbon, pollutants and grid in a bar of their own when there are any
+  const cash = cashChart(sim, 'USD', col).traces;
+  assert.equal(cash.length, 7);
+  assert.deepEqual(cash[5].y, [-1, -1]);
+  assert.equal(cashChart({ ...sim, result: { ...sim.result, years: [year(1, { c_total: 4 })] } }, 'USD', col).traces.length, 6);
   const d = dispatchChart(hourly, weekStart(51), 168, false, col);
   assert.equal(d.layout.xaxis.range[1], weekStart(51) + 167);
 });

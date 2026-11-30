@@ -131,7 +131,9 @@ export function buildSld(D, P, showCables, F = null) {
       g += cb(x, y + 22, 'ACB') + (c.i === 1 ? faultTxt(x + 14, y + 40, 'pv_lv') : '') + cableLbl(x, y + 40, y + 110, cabTxt('lv_pv'), showCables);
       y += 110;
       if (s) {
-        g += ln(x, y, x, y + 10) + inverter(x, y + 30, [s.inv.name]) + badge(x + 26, y + 12, `×${D.invPerTr} per transformer`);
+        // the inverters built on each transformer, not how many would fit on it (invPerTr)
+        const per = D.nTrPV ? s.nInv / D.nTrPV : D.invPerTr;
+        g += ln(x, y, x, y + 10) + inverter(x, y + 30, [s.inv.name]) + badge(x + 26, y + 12, `×${fmtNum(per, per % 1 ? 1 : 0)} per transformer${per % 1 ? ' (average)' : ''}`);
         g += multi(x + 26, y + 34, [`INV  ${fmtNum(s.inv.pac_kw)} kW`, `${s.inv.vac} V AC / ${s.inv.vdc_max} V DC`], { size: 10 });
         y += 50;
         g += cableLbl(x, y, y + 70, cabTxt('dc'), showCables);

@@ -51,10 +51,18 @@ pub const DEVICES: [DevDef; 8] = [
     DevDef { key: "lv_gen", name: "Genset breaker", bus: &["gen_lv", "gen_term"], zone: "gen_lv", circuit: Some("lv_gen") },
 ];
 /// [downstream, upstream, fault bus, case]: the downstream device must clear the fault before the upstream one. Bus "head": a
-/// fault on the downstream MV feeder just past its breaker (fed by every other branch of the MV bus)
-pub const PAIRS: [(&str, &str, &str, &str); 7] = [
+/// fault on the downstream MV feeder just past its breaker (fed by every other branch of the MV bus). A source feeder has such
+/// faults too: the other feeders that feed them must wait for its breaker. One genset feeder against another is left out: the
+/// study has one device for them all.
+pub const PAIRS: [(&str, &str, &str, &str); 16] = [
     ("load", "mv_gen", "head", "Fault on the load feeder"), ("load", "mv_bess", "head", "Fault on the load feeder"),
     ("load", "mv_pv", "head", "Fault on the load feeder"), ("load", "grid", "head", "Fault on the load feeder"),
+    ("mv_pv", "mv_gen", "head", "Fault on the PV feeder"), ("mv_pv", "mv_bess", "head", "Fault on the PV feeder"),
+    ("mv_pv", "grid", "head", "Fault on the PV feeder"),
+    ("mv_bess", "mv_gen", "head", "Fault on the BESS feeder"), ("mv_bess", "mv_pv", "head", "Fault on the BESS feeder"),
+    ("mv_bess", "grid", "head", "Fault on the BESS feeder"),
+    ("mv_gen", "mv_bess", "head", "Fault on the genset feeder"), ("mv_gen", "mv_pv", "head", "Fault on the genset feeder"),
+    ("mv_gen", "grid", "head", "Fault on the genset feeder"),
     ("mv_gen", "lv_gen", "mv", "Fault on the MV bus"), ("lv_pv", "mv_pv", "pv_inv", "Fault on an inverter cable"),
     ("lv_bess", "mv_bess", "bess_pcs", "Fault on a PCS cable"),
 ];

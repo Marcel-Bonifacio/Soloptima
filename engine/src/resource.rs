@@ -93,10 +93,10 @@ fn year_json(y: &YearRun) -> Value {
 
 struct Run { hyb: SimResult, base: SimResult, hf: FinSim, bf: FinSim, sy: f64, ghi: f64, poa: f64 }
 
-fn one_run(p: &Project, years: &[WeatherYear], i: usize, s: f64, sz: &Sizing) -> Result<Run, Error> {
+fn one_run(p: &Project, years: &[WeatherYear], i: usize, s: f64, sz: &Sizing, all_years: bool) -> Result<Run, Error> {
     let n = years.len();
     let mut q = p.clone();
-    q.sim.all_years = false;
+    q.sim.all_years = all_years;
     if i < n {
         q.wx = years[i].wx.clone();
     } else if i > n {
@@ -126,12 +126,18 @@ pub fn resource_years(p: &Project, raw: &Value, years: &[WeatherYear], b: &Uncer
     let s = if ss > 0.0 { ss } else { 0.05 };   // irradiance step of the elasticity (5 % when the budget is zero)
     let sz = Sizing::of(p);
 
+    // A tariff solved for a target IRR is solved as the finance page solves it, on the project's own simulation of every year
+    // when it simulates them all, so the revenue amounts match that page (run n+3, the P50 anchor's weather; not counted in
+    // the progress). Every other run, and the finance of each, is year 1 repeated, so the ratios stay as they were.
+    let f0 = parse_finance(raw.at("finance"));
+    let full = f0.solve && f0.model != "host" && p.sim.all_years;
     // Runs 0..n-1: the historical years; n: the project's weather (P50 anchor); n+1, n+2: its irradiance x (1 + s), x (1 - s).
     prog.total.store((n + 3) as i64, Relaxed);
     prog.done.store(0, Relaxed);
-    let runs: Vec<Option<Run>> = (0..n + 3).into_par_iter().map(|i| {
+    let runs: Vec<Option<Run>> = (0..n + 3 + usize::from(full)).into_par_iter().map(|i| {
         if prog.cancel.load(Relaxed) { return Ok(None); }
-        let r = one_run(p, years, i, s, &sz).map_err(|e| {
+        if i == n + 3 { return one_run(p, years, n, s, &sz, true).map(Some); }
+        let r = one_run(p, years, i, s, &sz, false).map_err(|e| {
             if i < n { Error(format!("Weather year {}: {}", years[i].year, e.0)) } else { e }
         })?;
         prog.done.fetch_add(1, Relaxed);
@@ -142,10 +148,10 @@ pub fn resource_years(p: &Project, raw: &Value, years: &[WeatherYear], b: &Uncer
 
     // Project finance on the same contract in every weather year: a tariff solved for a target IRR is solved for the P50 case
     // and then kept, and the contracted energy (take-or-pay, shortfall threshold) stays at its P50 value.
-    let f0 = parse_finance(raw.at("finance"));
     let a = &runs[n];
     let e1_anchor = a.hyb.years[0].served_site * a.hyb.years[0].re_fraction;
-    let scale = run_finance(p, &f0, &a.hf, &a.bf, 0.0).at("metrics").get("tariff_scale", 1.0);
+    let basis = if full { &runs[n + 3] } else { a };
+    let scale = run_finance(p, &f0, &basis.hf, &basis.bf, 0.0).at("metrics").get("tariff_scale", 1.0);
     let record = |r: &Run, year: i32| {
         let h = &r.hyb.years[0];
         let bb = &r.base.years[0];

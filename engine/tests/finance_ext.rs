@@ -221,3 +221,26 @@ fn an_investor_that_pays_nothing_flips_at_the_earliest_year() {
     assert_eq!(m(&r, "flip_year"), 3.0);
     assert_eq!(m(&r, "te_investment"), 0.0);
 }
+
+#[test]
+fn the_tariff_is_solved_when_sculpted_debt_can_cover_the_whole_cost() {
+    // cost 1000, CFADS 100 x tariff scale s for 20 years, debt sized at DSCR 1.3 over 10 years at 7.4 %: the debt capacity
+    // 100 s / 1.3 x 6.8952 = 530.4 s reaches the cost at s = 1.885, where no equity is left and there is no IRR. Equity IRR
+    // 15 %: -(1000 - 530.4 s) + 23.08 s x 5.0188 + 100 s x 5.0188 x 1.15^-10 = 0, s = 1.298, below that point
+    let (mut h, mut b) = (FinSim::default(), FinSim::default());
+    for _ in 0..20 {
+        h.years.push(FinYear { served_site: 1000.0, re_fraction: 1.0, ..Default::default() });
+        b.years.push(FinYear::default());
+    }
+    h.capex_pv = 1000.0;
+    let mut p = Project::default();
+    p.econ.lifetime = 20;
+    let f = parse_finance(&Value::parse(r#"{"model":"ppa","components":[{"v1":0.1}],"solve":true,"target_irr":0.15,"sizing":"dscr",
+        "repayment":"sculpted","dscr_target":1.3,"interest":0.074,"tenor":10,"construction_years":0,"upfront_fee":0,"dsra_months":0,
+        "insurance_pct":0,"tax_rate":0,"terminal":"transfer"}"#).unwrap());
+    let r = run_finance(&p, &f, &h, &b, 0.0);
+    assert!(r.at("solved").getb("ok", false), "{}", r.at("solved").dump());
+    assert!(close(m(&r, "tariff_scale"), 1.298, 1e-3), "{}", m(&r, "tariff_scale"));
+    assert!((m(&r, "equity_irr") - 0.15).abs() < 1e-6);
+    assert!(m(&r, "debt") < m(&r, "total_installed_cost"));
+}

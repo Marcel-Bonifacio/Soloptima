@@ -6,6 +6,7 @@
 //! (IEC 60909-0:2016, full converters). For every fault bus the tree is re-rooted at the fault: each node's admittance towards
 //! the sources gives the fault current, the current of every branch (for the protection) and each source's share. Earth faults
 //! use the zero-sequence network from the transformer vector groups and the MV earthing.
+use super::design::kva_of;
 use super::util::{circuit, find_in, jmax, jmin, jn, jround, js_num, max_of, num, obj, selected_in, truthy, C, SQ3};
 use crate::json::Value;
 use std::collections::BTreeMap;
@@ -229,7 +230,8 @@ pub fn fault_network(p: &Value, d: &Value, max: bool) -> Network {
         let n_i = jmax(1.0, jn(s, "nInv") / n_tr);
         let inv_ = s.at("inv");
         let kv_l = jn(inv_, "vac") / 1000.0;
-        let j = if max { b.ifault(inv_, "PV inverter") * jn(inv_, "pac_kw") / 1000.0 / SB } else { 0.0 };
+        // a multiple of the rated current, so of the apparent power
+        let j = if max { b.ifault(inv_, "PV inverter") * kva_of(inv_, jn(inv_, "pac_kw")) / 1000.0 / SB } else { 0.0 };
         let t = b.trafo(tr_pv, kv_l);
         b.group(bus, n_feed, |b, parent, k, ex| {
             let mut prev = parent;
@@ -259,7 +261,10 @@ pub fn fault_network(p: &Value, d: &Value, max: bool) -> Network {
         let kv_l = (if truthy(bat) { jn(bat, "vac") } else { 690.0 }) / 1000.0;
         let n_b = jmax(1.0, jn(d, "nB"));
         let per = jmax(1.0, jround(n_b / n_trb));
-        let j = b.ifault(bat, "battery PCS") * jn(bess, "power_kw") / n_b / 1000.0 / SB;
+        // each PCS at its rated apparent power (units × the datasheet's, as the design builds them), not the battery power
+        // shared out; without a datasheet power the battery power is one unit
+        let unit = if truthy(bat) && jn(bat, "power_kw") > 0.0 { kva_of(bat, jn(bat, "power_kw")) } else { jn(bess, "power_kw") / n_b };
+        let j = b.ifault(bat, "battery PCS") * unit / 1000.0 / SB;
         let t = b.trafo(tr_b, kv_l);
         let mc = b.cable("mv_bess", mv_kv, 1.0);
         let mvb = b.add(Node::new(bus as i64, mv_kv).branch(mc).tag(Some("bess_mv"), "BESS MV node", Some("mv_bess")));

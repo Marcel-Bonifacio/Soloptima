@@ -2,7 +2,8 @@
 //! tests/fixtures/electrical/ was written by the interface's ui/src/lib/equip/ (design, auto-size, apply, load flow, short
 //! circuit and protection) before the port, with each hourly series kept as a fingerprint (length, sum, min, max, 24 hours).
 //! Numbers must agree to 1e-9 relative, texts exactly. The load flow and protection tests take the JavaScript design as their
-//! input, so each module is checked on its own; the last test runs them on the engine's own design.
+//! input, so each module is checked on its own; the last test runs them on the engine's own design. Deliberate changes since
+//! the port are listed in docs/VALIDATION.md; SOLOPTIMA_BLESS=1 writes the cases again from the engine.
 use soloptima_engine::electrical::{design, loadflow, protection, Req};
 use soloptima_engine::Value;
 use std::path::Path;
@@ -64,8 +65,9 @@ fn fingerprint(v: &Value) -> Value {
 // the utility short-circuit power is set). The reactive-power results are written only with a power factor asked at the
 // point of connection, which no fixture sets, so they need no entry. The islanded N-1 screen (`islands`, with
 // electrical.n1_check) and the unbalanced-fault screen (`unbalanced`, with electrical.ubf_vpos and a utility) need inputs no
-// fixture has either; they are listed so a fixture written later with them still compares.
-const NEW_KEYS: &[&str] = &["weakGrid", "islands", "unbalanced"];
+// fixture has either; they are listed so a fixture written later with them still compares. The load flow's count of hours
+// that did not converge, and the feeder length of a PV feeder measured on the layout, came later still.
+const NEW_KEYS: &[&str] = &["weakGrid", "islands", "unbalanced", "unconverged", "Lfeed"];
 
 // what the engine wrote (`got`) against what the JavaScript wrote (`want`); a key the JavaScript left undefined may be null
 fn same(got: &Value, want: &Value, path: &str, errs: &mut Vec<String>) {
@@ -99,10 +101,47 @@ fn check(case: &str, what: &str, got: &Value, want: &Value) -> Vec<String> {
 
 fn report(errs: Vec<String>) { assert!(errs.is_empty(), "{} differences:\n{}", errs.len(), errs.join("\n")); }
 
+// SOLOPTIMA_BLESS=1 (as tests/common/bless.rs): a deliberate change of the answers writes every case again from the engine. The
+// load flow and protection tests take the case's design as their input, so all of it is written from the engine's own design.
+// Only design_matches_the_javascript writes; the other parity tests stand aside meanwhile.
+fn bless() -> bool { std::env::var_os("SOLOPTIMA_BLESS").is_some() }
+fn rewrite(name: &str, f: &Value) {
+    let fp = |v: &Value| fingerprint(&Value::parse(&v.dump()).unwrap());
+    let (r, path) = (f.at("request"), Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/electrical/{name}.json")));
+    let mut doc = Value::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();   // the request keeps its "@name" series
+    let (p, sim) = (r.at("project"), r.at("sim"));
+    let d = design::compute_design(&Req::of(r));
+    let mut q = p.clone();
+    let n = design::auto_size(&mut q, r.at("pvr"), sim, r.at("lengths"));
+    let mut auto = Value::object();
+    auto.set("count", n as f64);
+    auto.set("electrical", fp(q.at("electrical")));
+    let mut q = p.clone();
+    let mut apply = Value::object();
+    match design::apply_losses(&mut q, &d, &Value::Null) {
+        Ok(rte) => { apply.set("rte_base", rte); for k in ["pv", "bess", "aux", "electrical"] { apply.set(k, fp(q.at(k))); } }
+        Err(e) => apply.set("error", e),
+    }
+    let hours: Vec<Value> = f.at("bus_hours").arr().iter().map(|h| {
+        let mut x = h.clone();
+        x.set("buses", fp(&loadflow::bus_voltages(p, &d, sim, h.get("t", 0.0) as usize)));
+        x
+    }).collect();
+    for (k, v) in [("design", fp(&d)), ("autosize", auto), ("apply", apply), ("loadflow", fp(&loadflow::run_load_flow(p, &d, sim))),
+        ("bus_hours", Value::Arr(hours)), ("protection", fp(&protection::protection_study(p, &d)))] {
+        doc.set(k, v);
+    }
+    // whole or not at all: the other tests read the cases meanwhile
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, doc.dump()).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+}
+
 #[test]
 fn design_matches_the_javascript() {
     let mut errs = vec![];
     for (name, f) in fixtures() {
+        if bless() { rewrite(&name, &f); continue; }
         let r = f.at("request");
         errs.extend(check(&name, "design", &design::compute_design(&Req::of(r)), f.at("design")));
     }
@@ -111,6 +150,7 @@ fn design_matches_the_javascript() {
 
 #[test]
 fn auto_size_and_apply_match_the_javascript() {
+    if bless() { return; }
     let mut errs = vec![];
     for (name, f) in fixtures() {
         let r = f.at("request");
@@ -135,6 +175,7 @@ fn auto_size_and_apply_match_the_javascript() {
 
 #[test]
 fn load_flow_matches_the_javascript() {
+    if bless() { return; }
     let mut errs = vec![];
     for (name, f) in fixtures() {
         let r = f.at("request");
@@ -150,6 +191,7 @@ fn load_flow_matches_the_javascript() {
 
 #[test]
 fn short_circuit_and_protection_match_the_javascript() {
+    if bless() { return; }
     let mut errs = vec![];
     for (name, f) in fixtures() {
         let r = f.at("request");
@@ -160,6 +202,7 @@ fn short_circuit_and_protection_match_the_javascript() {
 
 #[test]
 fn the_engine_runs_the_whole_study_on_its_own_design() {
+    if bless() { return; }
     let mut errs = vec![];
     for (name, f) in fixtures() {
         let r = f.at("request");
@@ -517,4 +560,157 @@ fn the_unbalanced_fault_screen_by_hand() {
     // an isolated plant has none
     put(&mut r, &["project", "electrical", "grid_mva"], Value::Num(0.0));
     assert!(design::compute_design(&Req::of(&r)).at("unbalanced").is_null());
+}
+
+// ---------------------------------------------------------------- fixes after review 2.2.0
+
+// the series of hour t of the request's sim set to x everywhere else 0, as the dispatch sends it
+fn one_hour(t: usize, x: f64) -> Value { Value::from((0..HOURS).map(|h| if h == t { x } else { 0.0 }).collect::<Vec<f64>>()) }
+// a hand value of R at 70 °C of a cable datasheet (Ω/m)
+fn r70(cab: &Value) -> f64 { cab.get("r20", 0.0) * (1.0 + (if cab.at("material").str() == "Al" { 0.00403 } else { 0.00393 }) * 50.0) / 1000.0 }
+
+#[test]
+fn applying_the_losses_again_keeps_the_inverter_count() {
+    // base: 7 inverters; the ratio written back to 3 decimals used to give 7.0027 inverters next time, and so 8, 9, ...
+    let mut r = case("base");
+    let n0 = design::compute_design(&Req::of(&r)).at("str").get("nInv", 0.0);
+    assert_eq!(n0, 7.0);
+    let mut ratios = vec![];
+    for _ in 0..3 {
+        let d = design::compute_design(&Req::of(&r));
+        assert_eq!(d.at("str").get("nInv", 0.0), n0);
+        let mut p = r.at("project").clone();
+        design::apply_losses(&mut p, &d, &Value::Null).unwrap();
+        ratios.push(p.at("pv").get("dc_ac_ratio", 0.0));
+        put(&mut r, &["project"], p);
+    }
+    assert!(ratios.iter().all(|&x| x == ratios[0]) && ratios[0] == 1.297, "{ratios:?}");
+}
+
+#[test]
+fn exported_pv_is_injected_in_the_load_flow() {
+    // hour 12 of the base case: 2,400 kW of PV, 1,000 kW of it to the load and 1,120 kW to the battery; 280 kW exported
+    let r = case("base");
+    let mut x = r.clone();
+    put(&mut x, &["sim", "result", "hourly", "grid_export"], one_hour(12, 280.0));
+    let d = design::compute_design(&Req::of(&r));
+    let pv_inv = |r: &Value, t: usize| {
+        let b = loadflow::bus_voltages(r.at("project"), &d, r.at("sim"), t);
+        let i = b.at("names").arr().iter().position(|n| n.str().starts_with("PV inverters")).unwrap();
+        b.at("vm").idx(i).num(0.0)
+    };
+    assert!(pv_inv(&x, 12) > pv_inv(&r, 12) + 1e-4, "the export raises the voltage at the inverters");
+    assert_eq!(pv_inv(&x, 13), pv_inv(&r, 13), "hours without export are unchanged");
+    let (a, b) = (loadflow::run_load_flow(r.at("project"), &d, r.at("sim")), loadflow::run_load_flow(x.at("project"), &d, x.at("sim")));
+    assert!(b.get("lossTot", 0.0) > a.get("lossTot", 0.0));
+}
+
+#[test]
+fn a_fault_at_the_head_of_a_source_feeder_is_graded_against_the_other_sources() {
+    // base: a fault just past the PV feeder breaker is fed by the gensets; their feeder must wait for the PV feeder
+    let r = case("base");
+    let pr = protection::protection_study(r.at("project"), &design::compute_design(&Req::of(&r)));
+    let g = |down: &str, up: &str| pr.at("grading").arr().iter().find(|g| g.at("down").str() == down && g.at("up").str() == up).cloned();
+    for (down, label) in [("mv_pv", "Fault on the PV feeder"), ("mv_bess", "Fault on the BESS feeder")] {
+        let x = g(down, "mv_gen").expect(down);
+        assert_eq!(x.at("label").str(), label);
+        assert!(x.getb("ok", false) && x.get("tu", 0.0) - x.get("td", 0.0) >= pr.get("margin", 0.0) - 1e-6, "{}", x.dump());
+    }
+    let x = g("mv_gen", "mv_bess").expect("genset feeder fault");
+    assert!(x.getb("ok", false), "the PCS gives too little current to trip its feeder: {}", x.dump());
+    assert!(pr.at("grading").arr().iter().all(|g| g.getb("ok", false)), "{}", pr.at("grading").dump());
+}
+
+#[test]
+fn the_pv_feeder_loses_energy_on_the_inverters_built() {
+    // base: 7 × 330 kW inverters on one 3,150 kVA transformer that could take 9: rated for 9, losses on 7
+    let r = case("base");
+    let d = design::compute_design(&Req::of(&r));
+    let c = circuit(&d, "mv_pv");
+    let i = |n: f64| n * 330.0 * 1000.0 / (3f64.sqrt() * 20000.0);
+    near(c.get("I", 0.0), i(9.0));
+    near(c.get("Iop", 0.0), i(7.0));
+    near(c.get("ploss", 0.0), 3.0 * i(7.0) * i(7.0) * r70(c.at("cab")) * 800.0 / 1000.0);
+    // the load flow and the diagram count 7 inverter cables in parallel too
+    let b = loadflow::bus_voltages(r.at("project"), &d, r.at("sim"), 12);
+    assert!(b.at("names").arr().iter().any(|n| n.str() == "PV inverters 1 (\u{d7}7)"), "{}", b.at("names").dump());
+}
+
+#[test]
+fn a_pv_feeder_measured_on_the_layout_is_as_long_as_its_farthest_station() {
+    // four PV transformers on one feeder; the layout's PV stations average 802.8 m, the farthest 1,075.3 m
+    let mut r = case("layout_lengths");
+    put(&mut r, &["project", "pv", "capacity_kwp"], Value::Num(12000.0));
+    let d = design::compute_design(&Req::of(&r));
+    assert_eq!((d.get("nTrPV", 0.0), circuit(&d, "mv_pv").get("count", 0.0)), (4.0, 1.0));
+    let c = circuit(&d, "mv_pv");
+    assert_eq!((c.get("L", 0.0), c.get("Lfeed", 0.0)), (802.8, 1075.3));
+    let (cab, runs) = (c.at("cab"), c.get("runs", 0.0));
+    near(c.get("cost", 0.0), cab.get("price", 0.0) * 1075.3 * runs);
+    near(c.get("ploss", 0.0), 3.0 * c.get("Iop", 0.0).powi(2) * r70(cab) * 1075.3 / runs * c.get("lossF", 0.0) / 1000.0);
+    // two feeders of two: which stations share one is not known, so the average run × 2k / (k + 1)
+    put(&mut r, &["project", "electrical", "pv_per_feeder"], Value::Num(2.0));
+    let c = circuit(&design::compute_design(&Req::of(&r)), "mv_pv").clone();
+    assert_eq!(c.get("count", 0.0), 2.0);
+    near(c.get("Lfeed", 0.0), 802.8 * 4.0 / 3.0);
+    // typed lengths are feeder lengths already
+    assert!(circuit(&design::compute_design(&Req::of(&case("base"))), "mv_pv").at("Lfeed").is_null());
+}
+
+#[test]
+fn grid_charging_counts_in_the_battery_path_loss() {
+    let r = case("base");
+    let mut x = r.clone();
+    put(&mut x, &["sim", "result", "hourly", "grid_to_bess"], Value::from(vec![300.0; HOURS]));
+    let (a, b) = (design::compute_design(&Req::of(&r)), design::compute_design(&Req::of(&x)));
+    assert!(circuit(&b, "mv_bess").get("annual", 0.0) > circuit(&a, "mv_bess").get("annual", 0.0));
+    assert!(b.at("loss").get("bess_ll", 0.0) > a.at("loss").get("bess_ll", 0.0));
+}
+
+#[test]
+fn converters_feed_faults_at_their_installed_rating() {
+    let r = case("base");
+    let conv = |r: &Value| {
+        let pr = protection::protection_study(r.at("project"), &design::compute_design(&Req::of(r)));
+        pr.at("F").at("buses").arr().iter().find(|b| b.at("id").str() == "mv").unwrap().at("max").at("src").get("conv", 0.0)
+    };
+    // two 1,250 kW PCS whether the battery is dispatched at 2,000 or 2,500 kW
+    let mut x = r.clone();
+    put(datasheet(&mut x, "battery", None), &["power_kw"], Value::Num(1250.0));
+    let mut y = x.clone();
+    put(&mut y, &["project", "bess", "power_kw"], Value::Num(2000.0));
+    assert_eq!(design::compute_design(&Req::of(&y)).get("nB", 0.0), 2.0);
+    near(conv(&y), conv(&x));
+    // a current limit is a multiple of the rated current, so of the kVA
+    let mut z = r.clone();
+    put(datasheet(&mut z, "inverter", None), &["kva"], Value::Num(363.0));
+    assert!(conv(&z) > conv(&r));
+}
+
+#[test]
+fn the_load_flow_counts_the_hours_it_did_not_converge() {
+    let r = case("base");
+    let d = design::compute_design(&Req::of(&r));
+    let lf = loadflow::run_load_flow(r.at("project"), &d, r.at("sim"));
+    assert_eq!(lf.get("unconverged", -1.0), 0.0);
+    // a load that is no number in one hour: the sweep never settles, and the load feeder's bus, with no voltage, is out of
+    // its limits (the other branches of the radial network do not carry its current)
+    let mut x = r.clone();
+    let mut load = r.at("sim").at("result").at("hourly").getv("load");
+    load[100] = f64::NAN;
+    put(&mut x, &["sim", "result", "hourly", "load"], Value::from(load));
+    let nan = loadflow::run_load_flow(x.at("project"), &d, x.at("sim"));
+    assert_eq!(nan.get("unconverged", -1.0), 1.0);
+    assert_eq!(nan.get("viol", 0.0), lf.get("viol", 0.0) + 1.0);
+}
+
+#[test]
+fn a_string_drops_at_its_operating_current() {
+    // 1.25 × Isc sets the current rating; the drop is at Imp: 2 Imp R L / V
+    let r = case("base");
+    let d = design::compute_design(&Req::of(&r));
+    let c = circuit(&d, "dc");
+    assert!(c.get("I", 0.0) > c.get("Iop", 0.0));
+    near(c.get("util", 0.0), c.get("I", 0.0) / c.get("amp", 1.0));
+    near(c.get("dv", 0.0), 2.0 * c.get("Iop", 0.0) * r70(c.at("cab")) * c.get("L", 0.0) / c.get("runs", 1.0) / c.get("V", 1.0));
 }

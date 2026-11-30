@@ -28,7 +28,8 @@ const clearBuses = () => { BUS = null; busHour = -1; busCache.clear(); };
 // What the engine needs of the project and its results: the inputs the design reads (the critical share and the grid
 // connection for the islanded N-1 screen), the PV yield's hourly AC, cell
 // temperature and plane irradiance, the dispatch's hourly flows and year 1, and the cable lengths measured on the layout map
-const HOURLY = ['pv_avail', 'pv_to_load', 'pv_to_bess', 'bess_dis', 'gen_to_load', 'gen_to_bess', 'gen_dump', 'gen_units', 'load', 'aux', 'wind_to_load', 'wind_to_bess', 'grid_to_bess'];
+const HOURLY = ['pv_avail', 'pv_to_load', 'pv_to_bess', 'bess_dis', 'gen_to_load', 'gen_to_bess', 'gen_dump', 'gen_units', 'load', 'aux', 'wind_to_load', 'wind_to_bess', 'grid_to_bess',
+  'grid_export'];
 function request() {
   const P = W.P, PVR = W.PVR, S = data.sim;
   const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && o[k] != null).map((k) => [k, o[k]]));

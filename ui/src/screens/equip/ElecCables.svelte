@@ -27,6 +27,7 @@
               {#if c.fromLayout}
                 <span title="Measured on the layout map: {c.lenFrom}, times the route factor. Untick Cable lengths from the layout map in the design basis to type it.">{fmtNum(c.L, c.L >= 100 ? 0 : 1)}</span>
                 {#if c.Lmax > c.L}<span class="cell-sub">longest {fmtNum(c.Lmax, 0)}</span>{/if}
+                {#if c.Lfeed != null}<span class="cell-sub" title="Length of each feeder, which the losses and the cost take: the stations are taken as spread evenly along it">feeder {fmtNum(c.Lfeed, 0)}</span>{/if}
               {:else}
                 <input type="number" min="0" step="1" style="width:72px" aria-label="Length in metres" value={c.L ?? ''} onchange={(e) => setLength(c.key, e.currentTarget.value)}>
               {/if}
