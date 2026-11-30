@@ -23,6 +23,12 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(p.load_kw.iter().all(|&x| nonneg(x)), "Load profile contains negative or invalid values.")?;
     let pv = &p.pv;
     need(pv.capacity_kwp >= 0.0 && pv.dc_ac_ratio > 0.3, "PV capacity must be non-negative and the DC/AC ratio above 0.3.")?;
+    need((0.0..=90.0).contains(&pv.tilt) && (pv.mount != "tracker" || (0.0..=90.0).contains(&pv.tracker_max_angle)),
+         "PV tilt must be 0 to 90 deg and the tracker's maximum rotation 0 to 90 deg.")?;
+    need(pv.module_eff > 0.0 && pv.module_eff < 1.0, "Module efficiency must be above 0 % and below 100 %.")?;
+    need((0.0..1.0).contains(&pv.soiling) && (0.0..=1.0).contains(&pv.albedo), "Soiling must be at least 0 % and below 100 %, and the ground albedo 0 to 1.")?;
+    need(pv.inverter_eff > 0.0 && pv.inverter_eff <= 1.0 && pv.availability > 0.0 && pv.availability <= 1.0 && (0.0..1.0).contains(&pv.ac_losses),
+         "Inverter efficiency and PV availability must be above 0 % and at most 100 %, and the AC losses at least 0 % and below 100 %.")?;
     need(outage_ok(pv.inverter_unit_kw, pv.inverter_outage_rate, pv.inverter_repair_h),
          "Inverter outages need an inverter block of 1 to 100 000 kW, 0 to 100 failures a year and a repair time of 0.25 to 8760 h.")?;
     need(pv.transposition == "hay_davies" || pv.transposition == "perez", "Transposition model must be hay_davies or perez.")?;
@@ -60,6 +66,8 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(pv.inverter_model == "constant"
              || (pv.inverter_model == "curve" && pv.inverter_eff > 0.5 && pv.inverter_eff < pv.inverter_eff_max && pv.inverter_eff_max <= 1.0),
          "Inverter curve needs a weighted efficiency above 50 % and below the peak efficiency, and a peak efficiency of at most 100 %.")?;
+    // a peak of 100 % leaves no loss to fit the curve to (the message above is the C++ engine's)
+    need(pv.inverter_model != "curve" || pv.inverter_eff_max < 1.0, "Inverter curve needs a peak efficiency below 100 %.")?;
     need(pv.degradation_model == "compound" || pv.degradation_model == "linear", "Degradation model must be compound or linear.")?;
     need((0.0..1.0).contains(&pv.degradation), "Annual PV degradation must be at least 0 % and below 100 %.")?;
     need((0.0..=0.1).contains(&pv.mppt_loss), "The MPP tracking loss must be 0 to 10 %.")?;

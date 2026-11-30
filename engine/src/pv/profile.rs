@@ -137,7 +137,9 @@ pub fn compute_pv_profile_groups(p: &Project, groups: &[ArrayGroup], detail: boo
         s_mppt += p_dc;
         let p_inv = if inv_curve {   // AC output y of DC input x, both per unit of the AC rating: x = y + k0 + k2 y^2
             let x = p_dc / ac_max;
-            if x > kinv[0] { ((1.0 + 4.0 * kinv[1] * (x - kinv[0])).sqrt() - 1.0) / (2.0 * kinv[1]) * ac_max } else { 0.0 }
+            if x <= kinv[0] { 0.0 }
+            else if kinv[1] > 0.0 { ((1.0 + 4.0 * kinv[1] * (x - kinv[0])).sqrt() - 1.0) / (2.0 * kinv[1]) * ac_max }
+            else { (x - kinv[0]) * ac_max }   // no loss growing with the load (a peak of 100 %): the root's limit
         } else {
             p_dc * pv.inverter_eff
         };

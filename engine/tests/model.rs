@@ -180,6 +180,20 @@ fn irradiance_and_further_pv_inputs_invalid_accepted_or_valid_refused() {
         && bad(&|x| { x.pv.bifaciality = 0.7; x.pv.gcr = 1.2; }) && !bad(&|x| x.pv.gcr = 1.2));
     assert!(bad(&|x| { x.pv.inverter_model = "curve".into(); x.pv.inverter_eff_max = 0.98; }) && bad(&|x| x.pv.horizon = vec![1.0, 2.0, 3.0])
         && bad(&|x| x.pv.iam_model = "fresnel".into()) && bad(&|x| x.pv.snow_monthly = vec![10.0; 12]) && !bad(&|x| x.pv.horizon = vec![5.0; 48]));
+    let curve = |m: f64| move |x: &mut Project| { x.pv.inverter_model = "curve".into(); x.pv.inverter_eff = 0.98; x.pv.inverter_eff_max = m; };
+    assert!(bad(&curve(1.0)) && !bad(&curve(0.99)) && !bad(&|x| x.pv.inverter_eff_max = 1.0), "a 100 % peak leaves the curve 0/0");
+}
+
+#[test]
+fn pv_scalars_out_of_range_refused() {
+    let bad = |f: &dyn Fn(&mut Project)| { let mut p = base(); f(&mut p); !valid(&p) };
+    let tracker = |a: f64| move |x: &mut Project| { x.pv.mount = "tracker".into(); x.pv.tracker_max_angle = a; };
+    assert!(bad(&tracker(-10.0)) && bad(&tracker(95.0)) && !bad(&tracker(60.0)) && !bad(&|x| x.pv.tracker_max_angle = -10.0), "tracker rotation");
+    assert!(bad(&|x| x.pv.tilt = -5.0) && bad(&|x| x.pv.tilt = 91.0) && !bad(&|x| x.pv.tilt = 90.0) && bad(&|x| x.pv.tilt = f64::NAN));
+    assert!(bad(&|x| x.pv.module_eff = 0.0) && bad(&|x| x.pv.module_eff = 1.0) && bad(&|x| x.pv.soiling = -0.01) && bad(&|x| x.pv.soiling = 1.0)
+        && bad(&|x| x.pv.albedo = 1.2) && bad(&|x| x.pv.albedo = -0.1) && !bad(&|x| x.pv.albedo = 1.0));
+    assert!(bad(&|x| x.pv.availability = 0.0) && bad(&|x| x.pv.availability = 1.01) && !bad(&|x| x.pv.availability = 1.0)
+        && bad(&|x| x.pv.ac_losses = 1.0) && bad(&|x| x.pv.ac_losses = -0.01) && bad(&|x| x.pv.inverter_eff = 0.0) && bad(&|x| x.pv.inverter_eff = 1.05));
 }
 
 #[test]

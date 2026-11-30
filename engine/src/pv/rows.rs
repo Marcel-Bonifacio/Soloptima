@@ -36,12 +36,13 @@ pub(crate) fn orientation(pv: &PVParams, s: &SunPos) -> Orientation {
     let (sun_e, sun_n, sun_u) = (sz * s_az, sz * c_az, s.cos_zenith);
     if pv.mount == "tracker" && (pv.tracker_axis_tilt != 0.0 || pv.tracker_cross_slope != 0.0) {
         // Tilted axis or sloped rows: sun projected across the axis, backtracking on the slope (Anderson and Mikofski 2020), module plane
-        // from the rotation (Marion and Dobos 2013). Rotation > 0 turns the modules towards axis azimuth + 90.
+        // from the rotation (Marion and Dobos 2013). Rotation > 0 turns the modules towards axis azimuth + 90. The axis rises towards
+        // its azimuth (pvlib has it falling), so the rotation that faces the sun takes -sin(axis tilt), as the module normal below.
         let (a, bt, bc) = (pv.tracker_axis_azimuth, pv.tracker_axis_tilt, pv.tracker_cross_slope);
         let ((sa, ca), (sbt, cbt)) = (sin_cos(a * D2R), sin_cos(bt * D2R));
         let (mut theta, mut shade) = (0.0, 0.0);
         if sun_u > 0.0 {
-            let ideal = (sun_e * ca - sun_n * sa).atan2(sun_e * sa * sbt + sun_n * sbt * ca + sun_u * cbt) * R2D;
+            let ideal = (sun_e * ca - sun_n * sa).atan2(-(sun_e * sa + sun_n * ca) * sbt + sun_u * cbt) * R2D;
             let gap = if pv.gcr > 0.0 { cosd(ideal - bc).abs() / (pv.gcr * cosd(bc)) } else { 2.0 };   // projected spacing / width
             theta = ideal;
             if pv.backtracking && gap < 1.0 { theta = ideal - (if ideal >= 0.0 { 1.0 } else { -1.0 }) * gap.acos() * R2D; }
@@ -313,4 +314,32 @@ pub fn edge_ground(tilt: f64, gcr: f64, h: f64, front: bool) -> EdgeGround {
     let total = if front { (1.0 - ct) / 2.0 } else { (1.0 + ct) / 2.0 };
     g.far = max(0.0, total - g.view.iter().fold(0.0, |a, x| a + x));
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tilted_axis_tracker_faces_the_sun() {
+        // Unconstrained true tracking takes the rotation of the highest cos(AOI), scanned about the axis as the help text has it
+        // (axis rising towards its azimuth)
+        let mut pv = PVParams { mount: "tracker".into(), backtracking: false, row_shading: false, tracker_max_angle: 180.0, ..Default::default() };
+        for (bt, a) in [(10.0, 0.0), (20.0, 0.0), (20.0, 180.0), (10.0, 30.0), (-15.0, 0.0)] {
+            pv.tracker_axis_tilt = bt;
+            pv.tracker_axis_azimuth = a;
+            let ((sa, ca), (sbt, cbt)) = (sin_cos(a * D2R), sin_cos(bt * D2R));
+            for (zen, saz) in [(20.0, 100.0), (50.0, 80.0), (70.0, 250.0), (35.0, 180.0), (60.0, 330.0), (85.0, 60.0)] {
+                let s = SunPos { zenith_deg: zen, azimuth_deg: saz, cos_zenith: cosd(zen), extra_normal: 1361.0 };
+                let sun = [sind(zen) * sind(saz), sind(zen) * cosd(saz), cosd(zen)];
+                let o = orientation(&pv, &s);
+                let got = sun[0] * sind(o.tilt) * sind(o.azimuth) + sun[1] * sind(o.tilt) * cosd(o.azimuth) + sun[2] * cosd(o.tilt);
+                let best = (-18000..=18000).map(|i| {
+                    let (st, ct) = sin_cos(f64::from(i) * 0.01 * D2R);
+                    sun[0] * (-sbt * sa * ct + ca * st) + sun[1] * (-sbt * ca * ct - sa * st) + sun[2] * cbt * ct
+                }).fold(-1.0, max);
+                assert!(got >= best - 1e-8, "axis tilt {bt}, azimuth {a}, sun {zen}/{saz}: cos(AOI) {got} below the best {best}");
+            }
+        }
+    }
 }
