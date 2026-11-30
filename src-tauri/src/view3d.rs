@@ -57,9 +57,11 @@ struct Gpu {
     ground_tex: Option<wgpu::BindGroup>,
     ground_quad: Option<wgpu::Buffer>,
     uniforms: wgpu::Buffer,
-    main: wgpu::BindGroup,
+    main_bgl: wgpu::BindGroupLayout,
+    shadow_sampler: wgpu::Sampler,
     light: wgpu::BindGroup,
-    smap: wgpu::TextureView,
+    /// the shadow map and the bind group that reads it with the uniforms: made for the first frame, freed with the view
+    smap: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     scene: Option<Scene>,
     /// the item being dragged in the 3D view, drawn with the scene (which then leaves it out)
     moving: Option<Scene>,
@@ -140,23 +142,37 @@ fn init() -> Result<Gpu, String> {
         mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: 8, ..Default::default()
     });
 
-    let smap = device.create_texture(&wgpu::TextureDescriptor {
+    let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default()
+    });
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: UNIFORMS, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let light = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &light_bgl,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }] });
+    Ok(Gpu { device, queue, backend, tri, line, shadow, ground, ground_bgl, ground_sampler, ground_tex: None, ground_quad: None, uniforms, main_bgl, shadow_sampler, light, smap: None, scene: None, moving: None, shadow_key: None, rev: 0, targets: None })
+}
+
+/// The shadow map (64 MB) and the bind group of the uniforms, the map and its comparing sampler
+fn shadow_map(g: &Gpu) -> (wgpu::TextureView, wgpu::BindGroup) {
+    let smap = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shadow map"), size: wgpu::Extent3d { width: SHADOW, height: SHADOW, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
         dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
     }).create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default()
-    });
-    let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: UNIFORMS, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    let main = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &main_bgl, entries: &[
-        wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+    let main = g.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &g.main_bgl, entries: &[
+        wgpu::BindGroupEntry { binding: 0, resource: g.uniforms.as_entire_binding() },
         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&smap) },
-        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&g.shadow_sampler) },
     ]});
-    let light = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &light_bgl,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }] });
-    Ok(Gpu { device, queue, backend, tri, line, shadow, ground, ground_bgl, ground_sampler, ground_tex: None, ground_quad: None, uniforms, main, light, smap, scene: None, moving: None, shadow_key: None, rev: 0, targets: None })
+    (smap, main)
+}
+
+/// Frees what the view holds on the GPU (view3d_close): its frames, the shadow map, the ground image and the meshes, about
+/// 200 MB at full size. The device and the pipelines stay, so the view opens again at once.
+fn free(g: &mut Gpu) {
+    (g.targets, g.smap, g.shadow_key) = (None, None, None);
+    (g.ground_tex, g.ground_quad, g.scene, g.moving) = (None, None, None, None);
+    g.rev += 1;
+    let _ = g.device.poll(wgpu::PollType::Poll);
 }
 
 /// The mesh of meshOf: a u32 count of triangle corners and the f32 radius of the scene, then the corners (triangles, then
@@ -287,7 +303,8 @@ fn render(g: &mut Gpu, v: &View) -> Result<Vec<u8>, String> {
         return Err("The 3D view asked for a frame it cannot draw.".into());
     }
     if g.targets.as_ref().is_none_or(|t| t.w != v.w || t.h != v.h) { g.targets = Some(targets(&g.device, v.w, v.h)); }
-    let (t, s) = (g.targets.as_ref().unwrap(), g.scene.as_ref());
+    if g.smap.is_none() { g.smap = Some(shadow_map(g)); g.shadow_key = None; }
+    let (t, s, (smap, main)) = (g.targets.as_ref().unwrap(), g.scene.as_ref(), g.smap.as_ref().unwrap());
     let parts: Vec<&Scene> = [g.scene.as_ref(), g.moving.as_ref()].into_iter().flatten().collect();
     let (view, eye) = camera(v);
     let lit = v.day && s.is_some();
@@ -304,7 +321,7 @@ fn render(g: &mut Gpu, v: &View) -> Result<Vec<u8>, String> {
     let mut enc = g.device.create_command_encoder(&Default::default());
     if shadows {
         let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.smap,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: smap,
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
             ..Default::default()
         });
@@ -325,7 +342,7 @@ fn render(g: &mut Gpu, v: &View) -> Result<Vec<u8>, String> {
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
             ..Default::default()
         });
-        p.set_bind_group(0, &g.main, &[]);
+        p.set_bind_group(0, main, &[]);
         if let (Some(tex), Some(quad)) = (&g.ground_tex, &g.ground_quad) {
             p.set_pipeline(&g.ground);
             p.set_bind_group(1, tex, &[]);
@@ -408,6 +425,18 @@ pub async fn view3d_ground(request: Request<'_>) -> Result<(), ApiError> {
 #[allow(clippy::too_many_arguments)]
 pub async fn view3d_frame(w: u32, h: u32, az: f64, el: f64, dist: f64, target: [f64; 3], sun: [f64; 3], day: bool, cells: [f64; 2]) -> Result<Response, ApiError> {
     on_gpu(move |g| render(g, &View { w, h, az, el, dist, target, sun, day, cells })).await.map(Response::new)
+}
+
+/// The view closed: what it held on the GPU is freed (see free). Sets nothing up when the GPU was never used.
+#[tauri::command]
+pub async fn view3d_close() -> Result<(), ApiError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut lock = GPU.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(Ok(g)) = lock.as_mut() else { return };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| free(g))).is_err() { *lock = None; }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("The 3D view failed: {e}")))
 }
 
 #[cfg(test)]
@@ -540,6 +569,28 @@ mod tests {
         assert!(set_ground(&mut g, &[0u8; 40]).is_err(), "short header");
         assert!(set_ground(&mut g, &ground(MAX_GROUND, 1, 0.0)).is_ok(), "the widest image");
         assert!(set_ground(&mut g, &[]).is_ok() && g.ground_tex.is_none() && g.ground_quad.is_none(), "empty clears it");
+    }
+
+    // closing the view frees its frames, shadow map, image and meshes; the next frame draws again, its shadows made anew;
+    // skipped on a machine without a graphics adapter
+    #[test]
+    fn closing_frees_and_draws_again() {
+        let Ok(mut g) = init() else { eprintln!("no graphics adapter: skipped"); return };
+        let mut mesh = vec![0u8; 8];
+        for p in [[-40.0f32, -40.0, 0.0], [40.0, -40.0, 0.0], [40.0, 40.0, 0.0], [-40.0, -40.0, 0.0], [40.0, 40.0, 0.0], [-40.0, 40.0, 0.0]] {
+            for x in [p[0], p[1], p[2], 0.0, 0.0] { mesh.extend_from_slice(&x.to_le_bytes()); }
+            mesh.extend_from_slice(&[150, 150, 150, 255]);
+        }
+        mesh[0..4].copy_from_slice(&6u32.to_le_bytes());
+        mesh[4..8].copy_from_slice(&60f32.to_le_bytes());
+        set_scene(&mut g, &mesh, false).unwrap();
+        let v = View { w: 64, h: 48, az: 180.0, el: 89.0, dist: 120.0, target: [0.0; 3], sun: [0.0, 0.0, 1.0], day: true, cells: [6.0, 12.0] };
+        let first = render(&mut g, &v).unwrap();
+        assert!(g.targets.is_some() && g.smap.is_some() && g.shadow_key.is_some());
+        free(&mut g);
+        assert!(g.targets.is_none() && g.smap.is_none() && g.shadow_key.is_none() && g.scene.is_none() && g.ground_tex.is_none());
+        set_scene(&mut g, &mesh, false).unwrap();
+        assert_eq!(render(&mut g, &v).unwrap(), first, "the same frame after closing and opening again");
     }
 
     // under a low sun the image beyond the sun's view of the scene, on the side away from it, is lit, not a dark band;
