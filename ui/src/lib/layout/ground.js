@@ -31,7 +31,8 @@ export function groundBox(scene) {
 }
 
 // The image's corners in the scene's metres at height z: south-west, south-east, north-east, north-west (the image's bottom
-// left, bottom right, top right, top left). Just under the plain ground's top, so the areas and faces at 0 draw over it.
+// left, bottom right, top right, top left). Just under the plain ground's top by default, so the areas and faces at 0 draw
+// over it; the GPU view lays it just under the lowest face (scene.js, floorOf), so the downhill side of a slope shows.
 export function groundCorners(box, pr, z = -0.02) {
   return [[box.la0, box.lo0], [box.la0, box.lo1], [box.la1, box.lo1], [box.la1, box.lo0]].map(([a, o]) => [...pr.fwd([a, o + box.wrap]), z]);
 }

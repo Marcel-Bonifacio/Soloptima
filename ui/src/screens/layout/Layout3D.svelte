@@ -4,13 +4,17 @@
      without a graphics adapter the canvas draws it farthest face first. Drag to turn it, shift-drag or the right button to pan,
      the wheel to zoom. A click selects an item for the inspector; its handles move it, turn it or size it, one undo step per
      drag, and the engine shades with the same shapes. -->
+<script module>
+  // the shell freeing the GPU memory of a view that closed (view3d_close), which a view opened again waits for
+  let closing = Promise.resolve();
+</script>
 <script>
   import { addFigures } from '../../lib/report-figs.svelte.js';
   import { toast } from '../../lib/toast.js';
   import { onMount, onDestroy, untrack } from 'svelte';
   import { call } from '../../lib/ipc.js';
   import { lay, P } from '../../lib/layout/map.svelte.js';
-  import { sceneOf, sunOf, cameraOf, drawList, pickFace, meshOf } from '../../lib/layout/scene.js';
+  import { sceneOf, sunOf, cameraOf, drawList, pickFace, meshOf, floorOf } from '../../lib/layout/scene.js';
   import { groundBox, groundCorners, groundBody, fetchGround, drawGround, GROUND_CREDIT } from '../../lib/layout/ground.js';
   import { frameOf, sizeOf, moveItem, turnItem, slopeTurns, withSlope, resizeItem, canSlope } from '../../lib/layout/transform.js';
   import { inverterBlocks, blockColours } from '../../lib/equip/blocks.js';
@@ -59,17 +63,32 @@
   });
   const items = () => P().layout.polygons || [];
   const sel = $derived(lay.selected != null && items()[lay.selected] ? lay.selected : null);
-  // the project's own extent: the centre and the half diagonal of everything drawn, which the view frames when it opens
+  // the project's own extent: the centre and the half diagonal of everything drawn, which the view frames when it opens.
+  // Held while an item is dragged: the scene then leaves the item out, and the camera's distance would jump with it.
+  let fitLast = null;
   const fit = $derived.by(() => {
-    if (!scene || !scene.faces.length) return null;
+    if (dragK != null && fitLast) return fitLast;
+    if (!scene || !scene.faces.length) return (fitLast = null);
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = 0;
     for (const f of scene.faces) for (const p of f.pts) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); z1 = Math.max(z1, p[2]); }
-    return { c: [(x0 + x1) / 2, (y0 + y1) / 2, 0], r: Math.max(15, Math.hypot(x1 - x0, y1 - y0) / 2, z1) };
+    return (fitLast = { c: [(x0 + x1) / 2, (y0 + y1) / 2, 0], r: Math.max(15, Math.hypot(x1 - x0, y1 - y0) / 2, z1) });
   });
   const dist = () => (fit ? fit.r * 2.6 / zoom : scene ? scene.size * 2.4 / zoom : 1);
   const cam = () => cameraOf(az, el, dist(), w, h, target);
 
   // ---------------------------------------------------------------- drawing: the GPU renderer, else the canvas
+  // a failed GPU call (the shell drops a failed device and sets it up afresh, without the scene) is tried again once, with the
+  // scene and the image sent again; failing again, the canvas draws for good. A frame drawn resets the try.
+  let lost = $state(0), gLost = $state(0), retried = false;
+  function gpuFailed() {
+    if (gpu === false) return;
+    // said only when it had drawn: without a graphics adapter the canvas takes over quietly, as it always has
+    if (retried) { if (gpu) toast('The graphics card failed: the 3D view is drawn without it, more slowly.', true); gpu = false; return; }
+    retried = true;
+    gSent = null; gLast = '';
+    lost++; gLost++;
+  }
+  const gpuCall = async (cmd, args) => { await closing; return call(cmd, args); };
   // meshes go one at a time, the latest of each kind after the one in flight, the scene before the moving item (a new scene
   // clears the moving item in the shell, so the item never shows twice or not at all)
   const pend = { scene: null, moving: null };
@@ -82,14 +101,15 @@
       while (pend.scene || pend.moving) {
         const k = pend.scene ? 'scene' : 'moving', m = pend[k];
         pend[k] = null;
-        const api = await call(k === 'scene' ? 'view3d_scene' : 'view3d_moving', m);
+        const api = await gpuCall(k === 'scene' ? 'view3d_scene' : 'view3d_moving', m);
         if (k === 'scene') gpu = api;
         meshRev++;
       }
-    } catch { gpu = false; } finally { sending = false; }
+    } catch { gpuFailed(); } finally { sending = false; }
   }
   const mapShown = $derived(mapOn && !!ground && !!ground.img);
   $effect(() => {
+    void lost;
     if (!shown || untrack(() => gpu) === false) return;
     send('scene', scene ? meshOf(scene, colourOf, cables, struts, true, mapShown && !gErr) : new Uint8Array(0));
   });
@@ -114,6 +134,7 @@
   // to the GPU: the image once, then only the corners as the scene's frame moves; nothing (it clears) without an image
   // gSent starts as unknown (true): the shell may still hold the image of a view shown before, so no image now clears it
   let gSent = /** @type {any} */ (true), gSending = false, gPend = null, gLast = '';
+  const floor = $derived(scene ? floorOf(scene) : 0);
   async function sendGround(body, img, key = '') {
     gPend = { body, img, key };
     if (gSending) return;
@@ -122,19 +143,26 @@
       while (gPend) {
         const g = gPend;
         gPend = null;
-        await call('view3d_ground', g.body);
+        await gpuCall('view3d_ground', g.body);
         gSent = g.img;
         gLast = g.key;
         gErr = false;
         meshRev++;
       }
-    } catch { gSent = null; gLast = ''; gErr = true; } finally { gSending = false; }
+    } catch (e) {
+      gSent = null; gLast = ''; gErr = true;
+      if (e && e.internal) lost++;   // the shell dropped the device with it: the scene goes again (without the image)
+    } finally { gSending = false; }
   }
   $effect(() => {
+    void gLost;
     if (!shown || gpu === false) return;
     const img = mapShown && scene ? ground.img : null;
-    if (!img) { if (gSent || gSending) sendGround(new Uint8Array(0), null); return; }
-    const corners = groundCorners(ground.box, scene.pr), key = corners.flat().join();
+    // cleared now as far as the next send knows, so the image goes whole if it is shown again before the clear is through
+    if (!img) { if (gSent || gSending) { gSent = null; sendGround(new Uint8Array(0), null); } return; }
+    // just under the lowest face, of the dragged item too: the downhill side of a sloped area lies below the level ground
+    const z = Math.min(floor, moving ? floorOf(moving) : 0) - 0.02;
+    const corners = groundCorners(ground.box, scene.pr, z), key = corners.flat().join();
     untrack(() => {
       if (gSent === img && gLast === key && !gSending) return;
       sendGround(groundBody(corners, gSent === img && !gPend ? null : img), img, key);
@@ -154,12 +182,13 @@
     try {
       do {
         again = false;
-        const v = frameView(), px = await call('view3d_frame', v);
+        const v = frameView(), px = await gpuCall('view3d_frame', v);
+        retried = false;
         if (!canvas) return;
         if (canvas.width !== v.w || canvas.height !== v.h) { canvas.width = v.w; canvas.height = v.h; }
         canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px), v.w, v.h), 0, 0);
       } while (again);
-    } catch { gpu = false; } finally { busy = false; }
+    } catch { gpuFailed(); } finally { busy = false; }
   }
   $effect(() => { void meshRev; if (!shown) return; frameView(); if (gpu && canvas) frame(); });
   $effect(() => {
@@ -225,7 +254,7 @@
     const ctx = over && over.getContext('2d');
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
-    if (over.width !== Math.round(w * dpr)) { over.width = Math.round(w * dpr); over.height = Math.round(h * dpr); }
+    if (over.width !== Math.round(w * dpr) || over.height !== Math.round(h * dpr)) { over.width = Math.round(w * dpr); over.height = Math.round(h * dpr); }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
     if (!scene) return;
@@ -283,10 +312,10 @@
     over.focus();
     const m = pos(e), k = e.button === 0 && !e.shiftKey ? hitHandle(m) : null;
     over.setPointerCapture(e.pointerId);
-    interacting = true;
+    // dragK and the lower resolution of `interacting` wait for the first move: a plain click neither rebuilds the scene
+    // without the item nor draws at another size
     if (k != null) {
       const g = items()[sel], h0 = handles(cam());
-      dragK = sel;
       drag = { k, m0: m, g, o: h0.o, d: h0.A[k], c0: h0.p0, last: Math.atan2(m[1] - h0.p0[1], m[0] - h0.p0[0]), turn: 0, s0: sizeOf(g, P()), t0: slopeTurns(g, P()) };
     } else drag = { view: e.button === 2 || e.shiftKey ? 'pan' : 'turn', m0: m, last: m, moved: false };
   }
@@ -298,6 +327,7 @@
       drag.last = m;
       if (Math.abs(m[0] - drag.m0[0]) + Math.abs(m[1] - drag.m0[1]) > 4) drag.moved = true;
       if (!drag.moved) return;
+      interacting = true;
       if (drag.view === 'turn') { az = (az - dx * 0.4 + 360) % 360; el = Math.min(89, Math.max(4, el + dy * 0.3)); }
       else {
         const c = cam(), k = dist() / (0.9 * Math.min(w, h)), fg = [c.eye[0] - target[0], c.eye[1] - target[1]], n = Math.hypot(...fg) || 1;
@@ -332,6 +362,7 @@
       const t = along(m, drag.o, drag.d) * (k === 2 ? 1 : 2);
       q = resizeItem(g, p, k, snapTo(Math.max(0.5, drag.s0[k] + t), 0.5));
     }
+    if (dragK == null) { dragK = sel; interacting = true; }
     preview = { k: sel, q };
   }
   function up(e) {
@@ -391,12 +422,23 @@
   const reset = () => { target = fit ? [...fit.c] : [0, 0, 0]; zoom = 1; az = 200; el = 35; };
   // framed on the project when it opens, for another project, and when the layout's size changes a lot (items moved in from
   // far away, a new site); never while an item is dragged. The wheel and the keys zoom from there.
-  let framed = null;
+  let framed = null, prLast = null;
   $effect(() => {
     const f = fit, id = P().id || '';
     if (!f || dragK != null) return;
     const was = untrack(() => framed);
-    if (!was || was.id !== id || f.r > was.r * 4 || f.r < was.r / 4) { framed = { id, r: f.r }; untrack(() => { target = [...f.c]; zoom = 1; }); }
+    if (!was || was.id !== id || f.r > was.r * 4 || f.r < was.r / 4) { framed = { id, r: f.r }; prLast = untrack(() => scene.pr); untrack(() => { target = [...f.c]; zoom = 1; }); }
+  });
+  // the scene's metres start at the middle of its items, which an edit can move: the target stays on the same ground point
+  $effect(() => {
+    const pr = scene && scene.pr, was = prLast;
+    if (!pr) return;
+    prLast = pr;
+    if (!was || was === pr) return;
+    untrack(() => {
+      const [x, y] = pr.fwd(was.inv([target[0], target[1]]));
+      if (Math.abs(x - target[0]) + Math.abs(y - target[1]) > 1e-6) target = [x, y, target[2]];
+    });
   });
 
   onMount(() => {
@@ -412,7 +454,8 @@
     clearInterval(timer);
     if (playing) timer = setInterval(() => { hour = hour >= 19 ? 5 : +(hour + 0.25).toFixed(2); }, 80);
   }
-  onDestroy(() => { clearInterval(timer); cancel(); });
+  // about 200 MB of frames, shadow map and image on the GPU at full size, freed when the view closes; the device stays
+  onDestroy(() => { clearInterval(timer); cancel(); if (gpu) closing = call('view3d_close').catch(() => {}); });
 </script>
 
 <div class="view3d" bind:this={wrap}>
