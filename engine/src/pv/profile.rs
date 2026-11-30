@@ -33,6 +33,9 @@ pub fn compute_pv_profile_groups(p: &Project, groups: &[ArrayGroup], detail: boo
         q.tilt = g.tilt;
         q.edge_share = g.edge_share(pv);
         if let Some(s) = g.slope { (q.ground_slope, q.ground_slope_azimuth) = (s[0], if s[1].is_finite() { s[1] } else { g.azimuth }); }   // both faces of east-west pairs on one ground
+        // east-west pairs stand ridge to ridge at twice the pitch of the GCR (fill.js): the ridge of the next pair is the edge that
+        // shades a face and bounds its sky, as the top of a row of one orientation at that pitch would
+        if g.east_west { q.gcr = pv.gcr / 2.0; }
         // a canopy is one plane of tables: nothing stands in front of a table, and the ground under it is shaded. With edge
         // rows on, the back of a bifacial canopy sees the ground as one open row of the canopy's width does; else nothing.
         if g.canopy {

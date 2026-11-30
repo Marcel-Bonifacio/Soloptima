@@ -171,6 +171,23 @@ test('the 3D view: faces of the layout, the sun, shadows and the camera', async 
   assert.ok(list.length > S.faces.length && list.every((p) => p.pts.every(([x, y]) => isFinite(x) && isFinite(y)) && /^#[0-9a-f]{6}$/.test(p.fill)));
 });
 
+test('the 3D view: a canopy and a steep roof face are one plane of tables, not a sawtooth', async () => {
+  const { sceneOf } = await import('../src/lib/layout/scene.js');
+  // every corner of every table on the plane z = c - y tan(tilt) of tables facing north (to the cm the saved corners keep); the
+  // rows step down to the north
+  const plane = (site, tilt) => {
+    const P = project([site]);
+    P.layout.result = fillLayout(P).result;
+    const t = sceneOf(P).faces.filter((f) => f.kind === 'table'), k = Math.tan(tilt * Math.PI / 180), c = t.flatMap((f) => f.pts.map(([, y, z]) => z + y * k));
+    return { rows: new Set(t.map((f) => Math.round(f.pts[0][2] * 100))).size, spread: Math.max(...c) - Math.min(...c) };
+  };
+  const canopy = plane({ type: 'site', latlngs: rect(0, 0, 60, 40), canopy: true, tilt: 20, azimuth: 0, h0: 3 }, 20);
+  assert.ok(canopy.rows >= 3 && canopy.spread < 0.02, `canopy rows ${canopy.rows}, off the plane by ${canopy.spread} m`);
+  // a roof face of 60° (its slope kept at most 45°, as roofArrays gives it): the tables on the face, not on a 45° plane
+  const roof = plane({ type: 'site', latlngs: rect(0, 0, 60, 40), base: 6, canopy: true, rooftop: true, tilt: 60, azimuth: 0, slope: 45, slope_azimuth: 0, h0: 0.15 }, 60);
+  assert.ok(roof.rows >= 3 && roof.spread < 0.02, `roof rows ${roof.rows}, off the plane by ${roof.spread} m`);
+});
+
 test('the 3D view: stations, inverters, cable routes, table colours and picking', async () => {
   const { sceneOf, sunOf, cameraOf, drawList, pickFace } = await import('../src/lib/layout/scene.js');
   const { inverterBlocks, autoPlace } = await import('../src/lib/equip/blocks.js');

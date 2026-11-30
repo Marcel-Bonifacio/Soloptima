@@ -726,6 +726,8 @@ pub struct StringLayout {
 pub struct TableStrings {
     pub blocks: Vec<Vec<Vec<u32>>>,
     pub points: Vec<Vec<u32>>,
+    /// its modules over those of a full table, so a short table on a roof weighs what it carries
+    pub weight: f64,
 }
 
 /// Elevation (deg) of the highest object edge above a point's horizontal at each NEAR_BINS azimuth: the largest over rays
@@ -889,7 +891,8 @@ impl NearShading {
         for (k, &x) in l.iter().enumerate() {
             if x < 1.0 { if let Some(t) = lay.table_of.get(k) { if let Some(f) = touched.get_mut(*t as usize) { *f = true; } } }
         }
-        let mut total = touched.iter().filter(|&&f| !f).count() as f64;
+        // each table weighted by its modules (full tables 1, so a layout of full tables takes the plain mean)
+        let mut total = lay.tables.iter().zip(&touched).filter(|x| !*x.1).fold(0.0, |s, x| s + x.0.weight);
         for (table, _) in lay.tables.iter().zip(&touched).filter(|x| *x.1) {
             let mut t = 0.0;
             for (string, own) in table.blocks.iter().zip(&table.points) {
@@ -906,9 +909,9 @@ impl NearShading {
                     NearModel::Linear => b.iter().sum::<f64>() / b.len() as f64,
                 };
             }
-            total += t / table.blocks.len().max(1) as f64;
+            total += table.weight * (t / table.blocks.len().max(1) as f64);
         }
-        total / lay.tables.len() as f64
+        total / lay.tables.iter().fold(0.0, |s, x| s + x.weight)
     }
 
     /// With translucent crowns: the solid layer, the crown layer and its crowns' mean transmission at point k
@@ -1111,7 +1114,7 @@ fn table_strings(n: [usize; 2], first: usize, pv: &crate::model::PVParams, along
     }
     let mut blocks = vec![Vec::new(); strings];
     for (r, row) in blk.into_iter().enumerate() { blocks[r * strings / bu].extend(row); }
-    TableStrings { blocks, points }
+    TableStrings { blocks, points, weight: f64::from(along.max(1)) / f64::from(pv.modules_along.max(along.max(1))) }
 }
 
 fn build_groups(p: &Project) -> Result<Vec<ArrayGroup>, Error> {
@@ -1227,13 +1230,29 @@ fn build_groups(p: &Project) -> Result<Vec<ArrayGroup>, Error> {
                     let base = match ar { Some(a) => a.base + table_height(a, pv), None => pv.mount_height };
                     // a table is rigid: it stands on the ground at its centre, as the 3D view draws it, and tilts from there
                     let (tx, ty) = ((c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4.0, (c[0][1] + c[1][1] + c[2][1] + c[3][1]) / 4.0);
-                    let base = base + fall.map_or(0.0, |f| f[2] * (tx - f[0]) + f[3] * (ty - f[1]));
+                    // a canopy (a carport, a roof face) is one plane at its tilt through the area's centre, as scene.js draws it:
+                    // each row lower by its way along the facing azimuth from the centre times tan(tilt), whatever the ground
+                    // slope (capped at 45 deg on a roof face), not every row at the centre height
+                    let canopy = ar.filter(|_| g.canopy).map(|a| {
+                        let m = a.pts.iter().fold([0.0, 0.0], |s, q| [s[0] + q[0], s[1] + q[1]]).map(|s| s / a.pts.len() as f64);
+                        let (sa, ca) = (g.azimuth * D2R).sin_cos();
+                        (m, sa, ca, (g.tilt * D2R).tan())
+                    });
+                    let drop = |x: f64, y: f64| canopy.map_or(0.0, |(m, sa, ca, k)| ((x - m[0]) * sa + (y - m[1]) * ca) * k);
+                    let base = if canopy.is_some() { base - drop(tx, ty) } else { base + fall.map_or(0.0, |f| f[2] * (tx - f[0]) + f[3] * (ty - f[1])) };
+                    // what a point stands on: the ground or roof of its area, under a canopy its plane moved down by the table height
+                    let surface = |x: f64, y: f64| match ar {
+                        Some(a) if canopy.is_some() => a.base - drop(x, y),
+                        Some(a) => a.base + fall.map_or(0.0, |f| f[2] * (x - f[0]) + f[3] * (y - f[1])),
+                        None => 0.0,
+                    };
                     let rise = if fixed { pv.row_width * (g.tilt * D2R).sin() } else { 0.0 };
                     for i in 0..n[0] {
                         for j in 0..n[1] {
                             let (u, v) = ((i as f64 + 0.5) / n[0] as f64, (j as f64 + 0.5) / n[1] as f64);
                             let (x, y) = (c[0][0] + u * ax + v * dx, c[0][1] + u * ay + v * dy);
-                            gp.push(ShadePoint { x, y, z: base + (0.5 - v) * rise, table: t });
+                            // the low edge of a low table stays above the roof or ground it stands on, not inside the building
+                            gp.push(ShadePoint { x, y, z: max(base + (0.5 - v) * rise, surface(x, y) + 0.05), table: t });
                         }
                     }
                 }
