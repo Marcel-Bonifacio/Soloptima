@@ -18,7 +18,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - name: Record
-        run: SOLOPTIMA_BLESS=1 cargo test -p soloptima-engine --locked --no-fail-fast
+        run: SOLOPTIMA_BLESS=1 cargo test -p soloptima-engine --locked --no-fail-fast -- --test-threads=1   # several tests write opt.json
       - name: Check the recorded answers
         run: cargo test -p soloptima-engine --locked
       - name: What moved
