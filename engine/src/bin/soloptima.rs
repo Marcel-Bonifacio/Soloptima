@@ -47,9 +47,11 @@ fn run(cmd: &str, args: &[String]) -> Result<(), Error> {
                 std::thread::sleep(Duration::from_millis(500));
             }
         });
-        let r = optimize(&p, &o, &prog);
-        fin.store(true, Relaxed);
-        r
+        // set on the way out, also when the optimiser panics: the scope waits for the progress thread before it passes the panic on
+        struct Fin<'a>(&'a AtomicBool);
+        impl Drop for Fin<'_> { fn drop(&mut self) { self.0.store(true, Relaxed); } }
+        let _fin = Fin(&fin);
+        optimize(&p, &o, &prog)
     })?;
     eprintln!("\r  {} simulations in {:.1} s", prog.done.load(Relaxed), t0.elapsed().as_secs_f64());
     write_out(args.get(1), &res)

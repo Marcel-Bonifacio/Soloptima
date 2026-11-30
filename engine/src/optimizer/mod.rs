@@ -157,6 +157,7 @@ pub fn parse_opt_settings(v: &Value, p: &Project) -> Result<OptSettings, Error> 
     o.sens_var = v.gets("sens_var", "");
     o.sens_values = v.getv("sens_values");
     if o.sens_values.len() > 20 { return Err(Error("At most 20 sensitivity values.".into())); }
+    if !o.sens_values.iter().all(|x| x.is_finite()) { return Err(Error("Sensitivity values must be numbers.".into())); }
     for &x in &o.sens_values { check_sensitivity(&o.sens_var, x)?; }
     o.algorithm = v.gets("algorithm", &o.algorithm);
     if !["grid", "pso", "mopso", "hshoa"].contains(&o.algorithm.as_str()) { o.algorithm = "grid".into(); }
