@@ -11,7 +11,7 @@ use crate::sim::{compare, simulate, SimInput, SimResult, Sizing};
 use crate::weather::WeatherService;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 const Z75: f64 = 0.6745;
@@ -251,12 +251,13 @@ impl WeatherYearsCache {
         n
     }
 
-    pub fn get(&self, svc: &WeatherService, source: &str, lat: f64, lon: f64, y0: i32, y1: i32) -> Result<Arc<WeatherSet>, Error> {
+    /// `cancel` stops the download between requests ("Cancelled.")
+    pub fn get(&self, svc: &WeatherService, source: &str, lat: f64, lon: f64, y0: i32, y1: i32, cancel: &AtomicBool) -> Result<Arc<WeatherSet>, Error> {
         let lat = (lat * 1000.0).round() / 1000.0;
         let lon = (lon * 1000.0).round() / 1000.0;
         let key = format!("{source} {lat:.3} {lon:.3} {y0} {y1}");
         if let Some(w) = self.sets.lock().unwrap().get(&key) { return Ok(w.clone()); }
-        let d = svc.fetch_weather_years(source, lat, lon, y0, y1)?;
+        let d = svc.fetch_weather_years_or_cancel(source, lat, lon, y0, y1, cancel)?;
         let mut w = WeatherSet { from: d.get("from", f64::from(y0)) as i32, to: d.get("to", f64::from(y1)) as i32,
                                  database: d.gets("database", source), ..Default::default() };
         let (mut filled, mut gap) = (0i32, 0i32);

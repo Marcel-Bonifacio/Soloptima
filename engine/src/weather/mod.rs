@@ -14,6 +14,7 @@ pub use time::{epoch_h_to_iso, iso_from_unix, iso_to_epoch_h};
 use crate::json::{Error, Value};
 use crate::model::HOURS;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 pub type R<T> = Result<T, Error>;
@@ -118,10 +119,15 @@ impl WeatherService {
     /// Every historical year from y0 to y1 for the inter-annual variability run. source: pvgis (2005-2023, PVGIS 5.3) |
     /// nasa_power (2001 to the last complete year). The range is clamped to the database. Returns {from, to, database, years}.
     pub fn fetch_weather_years(&self, source: &str, lat: f64, lon: f64, y0: i32, y1: i32) -> R<Value> {
+        self.fetch_weather_years_or_cancel(source, lat, lon, y0, y1, &AtomicBool::new(false))
+    }
+
+    /// The same; once `cancel` is set no further request is made and the answer is the error "Cancelled."
+    pub fn fetch_weather_years_or_cancel(&self, source: &str, lat: f64, lon: f64, y0: i32, y1: i32, cancel: &AtomicBool) -> R<Value> {
         let (y0, y1) = if y0 > y1 { (y1, y0) } else { (y0, y1) };
         match source {
-            "pvgis" => self.pvgis_years(lat, lon, y0, y1),
-            "nasa_power" => self.nasa_power_years(lat, lon, y0, y1),
+            "pvgis" => self.pvgis_years(lat, lon, y0, y1, cancel),
+            "nasa_power" => self.nasa_power_years(lat, lon, y0, y1, cancel),
             _ => fail(format!("Unknown weather source: {source}")),
         }
     }
