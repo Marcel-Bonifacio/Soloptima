@@ -305,3 +305,39 @@ fn the_network_client_reads_follows_redirects_and_reports_status() {
     assert_eq!(http.get(&format!("{base}/x"), "Soloptima/1.0").unwrap(), "agent");
     assert!(http.get("http://127.0.0.1:1/", "Soloptima/1.0").unwrap_err().0.starts_with("Download failed"));
 }
+
+struct SharedMock(Arc<MockHttp>);
+impl soloptima_engine::weather::Http for SharedMock { fn get(&self, u: &str, a: &str) -> Result<String, Error> { self.0.get(u, a) } }
+
+#[test]
+fn a_nasa_power_answer_shorter_than_a_year_is_refused_not_padded() {
+    let short = |n: i32| {
+        let obj = |name: &str| {
+            let v: Vec<String> = (0..n).map(|i| { let (mo, dd) = ymd(i / 24); format!("\"2019{mo:02}{dd:02}{:02}\":{:.2}", i % 24, sun(i)) }).collect();
+            format!("\"{name}\":{{{}}}", v.join(","))
+        };
+        let p: Vec<String> = ["ALLSKY_SFC_SW_DWN", "ALLSKY_SFC_SW_DNI", "ALLSKY_SFC_SW_DIFF", "T2M", "WS10M"].iter().map(|k| obj(k)).collect();
+        format!(r#"{{"geometry":{{"coordinates":[-1,7,111.2]}},"properties":{{"parameter":{{{}}}}}}}"#, p.join(","))
+    };
+    let mock = Arc::new(MockHttp::default());
+    let svc = WeatherService::new(Box::new(SharedMock(mock.clone()))).with_clock(|| 1_793_000_000);
+    mock.ok(&nasa_url(2019), short(8000));
+    assert_eq!(svc.fetch_weather("nasa_power", LAT, LON, 2019).unwrap_err().0,
+               "NASA POWER returned 8000 h for 2019, less than a year: try again later or choose another year.");
+    mock.ok(&nasa_url(2019), short(8760));
+    assert_eq!(svc.fetch_weather("nasa_power", LAT, LON, 2019).unwrap().at("ghi").len(), 8760);
+}
+
+#[test]
+fn a_cancelled_multi_year_download_makes_no_further_request() {
+    use std::sync::atomic::AtomicBool;
+    let mock = Arc::new(MockHttp::default());
+    for y in 2016..=2018 { mock.ok(&nasa_url(y), nasa(y, 0, 0, 0, false)); }
+    let svc = WeatherService::new(Box::new(SharedMock(mock.clone()))).with_clock(|| 1_793_000_000);
+    let cancelled = AtomicBool::new(true);
+    for s in ["nasa_power", "pvgis"] {
+        assert_eq!(svc.fetch_weather_years_or_cancel(s, LAT, LON, 2016, 2018, &cancelled).unwrap_err().0, "Cancelled.");
+    }
+    assert!(mock.urls().is_empty());
+    assert_eq!(svc.fetch_weather_years_or_cancel("nasa_power", LAT, LON, 2016, 2018, &AtomicBool::new(false)).unwrap().at("years").len(), 3);
+}

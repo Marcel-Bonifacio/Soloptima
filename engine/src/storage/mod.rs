@@ -80,19 +80,24 @@ impl Storage {
         Ok(d)
     }
 
-    /// Leftovers of interrupted saves (.tmp), older than a minute; returns how many were removed
+    /// Leftovers of interrupted saves, older than a minute; returns how many were removed. Only in the folders Soloptima writes
+    /// in and only its own temporary names: the data folder may be one the user shares with other programs.
     pub fn remove_temp_files(&self) -> usize {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);   // a save may be writing a newer one
+        let root = self.root();
+        let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        let mut dirs = vec![root.clone(), root.join("reports")];
+        if real_dir(&root.join("users")) {
+            for u in fs::read_dir(root.join("users")).into_iter().flatten().flatten() {
+                if u.file_type().is_ok_and(|t| t.is_dir()) { dirs.push(u.path()); dirs.push(u.path().join("projects")); }
+            }
+        }
         let mut n = 0;
-        let mut stack = vec![self.root()];
-        while let Some(d) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
+        for d in dirs.iter().filter(|d| real_dir(d)) {
+            for e in fs::read_dir(d).into_iter().flatten().flatten() {
                 let p = e.path();
-                let Ok(ft) = e.file_type() else { continue };
-                if ft.is_dir() { stack.push(p); continue; }
-                let regular = ft.is_file() || (ft.is_symlink() && fs::metadata(&p).is_ok_and(|m| m.is_file()));
-                if regular && p.extension().is_some_and(|x| x == "tmp") && fs::metadata(&p).and_then(|m| m.modified()).is_ok_and(|t| t < old) && fs::remove_file(&p).is_ok() { n += 1; }
+                if e.file_type().is_ok_and(|t| t.is_file()) && is_temp_name(&e.file_name().to_string_lossy())
+                    && fs::metadata(&p).and_then(|m| m.modified()).is_ok_and(|t| t < old) && fs::remove_file(&p).is_ok() { n += 1; }
             }
         }
         n
@@ -187,7 +192,8 @@ impl Storage {
         let d = self.user_dir(user)?.join("projects");
         let mut v: Vec<Value> = Vec::new();
         if d.exists() {
-            for e in ls(&d)? {
+            let entries = ls(&d)?;
+            for e in &entries {
                 let fname = e.file_name().to_string_lossy().into_owned();
                 let Some(id) = fname.strip_suffix(".meta.json").filter(|_| fname.len() >= 10) else { continue };
                 let Ok(text) = read_text(&e.path()) else { continue };
@@ -197,6 +203,22 @@ impl Storage {
                 for k in ["updated", "created"] {
                     if m.has(k) && !iso_time(&m.gets(k, "")) { remove(&mut m, k); }
                 }
+                v.push(m);
+            }
+            // a project whose save stopped before its meta was written: listed from the project itself, so it does not vanish
+            // from the list while list_users counts it (its next save writes the meta)
+            for e in &entries {
+                let fname = e.file_name().to_string_lossy().into_owned();
+                let Some(id) = fname.strip_suffix(".json").filter(|id| valid_id(id)) else { continue };   // not "x.meta" either
+                if fs::symlink_metadata(d.join(format!("{id}.meta.json"))).is_ok() { continue; }
+                let Ok(text) = read_text(&e.path()) else { continue };
+                let Ok(p) = Value::parse(&text) else { continue };
+                if !p.is_object() || p.gets("id", "") != id { continue; }   // as for metas: the id must be the file's name
+                let mut m = Value::object();
+                m.set("id", id);
+                m.set("name", p.gets("name", "Untitled"));
+                let mtime = fs::metadata(e.path()).and_then(|x| x.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                if let Some(t) = mtime { m.set("updated", iso_from_unix(t.as_secs() as i64)); }
                 v.push(m);
             }
         }

@@ -1,7 +1,7 @@
 //! Pitched roofs, shaped tree crowns, per-area table heights and sloped ground in the near shading: horizons against values
 //! worked out by hand, the shade points of a sloped area, the layout fields and their checks, and random layouts that must
 //! never give a NaN or an elevation outside 0 to 90 deg.
-use soloptima_engine::layout::parse_layout;
+use soloptima_engine::layout::{metres_per_degree, parse_layout};
 use soloptima_engine::shading::{array_groups, near_bin, near_horizon, NearShading, ShadePoint, NEAR_BINS};
 use soloptima_engine::*;
 
@@ -123,9 +123,9 @@ fn shaped_crowns_pass_light() {
 
 /// lat/lon of a point x m east, y m north of the site at (lat, lon)
 fn ll(x: f64, y: f64, loc: &Location) -> Value {
-    let kx = 111320.0 * (loc.lat * D2R).cos();
+    let [kx, ky] = metres_per_degree(loc.lat);
     let mut a = Value::array();
-    a.push(y / 110574.0 + loc.lat);
+    a.push(y / ky + loc.lat);
     a.push(x / kx + loc.lon);
     a
 }

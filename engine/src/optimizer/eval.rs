@@ -4,7 +4,8 @@ use super::{OptSettings, Progress};
 use crate::forecast::Forecaster;
 use crate::json::{fmt_g, Error, Value};
 use crate::model::Project;
-use crate::sim::{compare, mx, simulate, usable_kwh, Forecast, SimInput, SimResult, Sizing, YearResult};
+use crate::sim::{compare, mn, mx, simulate, usable_kwh, Forecast, SimInput, SimResult, Sizing, YearResult};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
@@ -67,20 +68,38 @@ impl Ctx<'_> {
     }
 }
 
+/// The objective of a design, lower is better, infinite when infeasible. For "re" the renewable fraction alone: `better` ranks
+/// equal fractions on cost, which added here would outweigh the fraction in a currency of large numbers.
 pub(crate) fn score(c: &Candidate, obj: &str) -> f64 {
     if !c.feasible { return f64::INFINITY; }
     match obj {
         "lcoe" => c.lcoe,
-        "re" => -c.re + 1e-12 * c.npc,   // tie-break on cost
+        "re" => -c.re,
         _ => c.npc,
     }
 }
 
+/// Whether `a` ranks before `b`: the better objective, and for "re" of equal renewable fractions the lower NPC
+pub(crate) fn better(a: &Candidate, b: &Candidate, obj: &str) -> bool {
+    let (x, y) = (score(a, obj), score(b, obj));
+    x < y || (obj == "re" && x == y && x.is_finite() && a.npc < b.npc)
+}
+
+/// `better` as an ordering, for sorts
+pub(crate) fn rank(a: &Candidate, b: &Candidate, obj: &str) -> Ordering {
+    if better(a, b, obj) { Ordering::Less } else if better(b, a, obj) { Ordering::Greater } else { Ordering::Equal }
+}
+
 pub(crate) type SizeKey = [i64; 6];
-/// A size and its genset rating (None: the project's) as a key; sizes within half a unit are one
-pub(crate) fn size_key(s: &Sizing, rating: Option<usize>) -> SizeKey {
-    [s.pv_kwp.round() as i64, s.bess_kwh.round() as i64, s.bess_kw.round() as i64, s.wind_units.round() as i64, s.gen_units.map_or(-1, i64::from),
-     rating.map_or(-1, |k| k as i64)]
+/// A size and its genset rating (None: the project's) as a key. Sizes closer than a thousandth of the search range (at most a
+/// whole kWp, kWh or kW) are one, so a swarm settling on a design does not simulate it again while the grid points of a small
+/// system stay apart.
+pub(crate) fn size_key(o: &OptSettings, s: &Sizing, rating: Option<usize>) -> SizeKey {
+    let q = |span: f64| mn(1.0, mx(span * 1e-3, 1e-6));
+    let cr = o.c_rates.iter().fold(0.0, |a, &b| mx(a, b));
+    let (qp, qe, qk) = (q(o.pv_max - o.pv_min), q(o.bess_max - o.bess_min), q((o.bess_max - o.bess_min) * cr));
+    [(s.pv_kwp / qp).round() as i64, (s.bess_kwh / qe).round() as i64, (s.bess_kw / qk).round() as i64, s.wind_units.round() as i64,
+     s.gen_units.map_or(-1, i64::from), rating.map_or(-1, |k| k as i64)]
 }
 
 /// Simulates size `s` with the main genset group at rating `rating` (None: the project's) against the diesel-only baseline
@@ -185,18 +204,18 @@ pub(crate) fn best_by_type<'a>(p: &Project, o: &OptSettings, cands: impl Iterato
     let mut types: BTreeMap<[bool; 4], TypeCount> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for c in cands {
-        if !seen.insert(size_key(&c.s, c.rating())) { continue; }
+        if !seen.insert(size_key(o, &c.s, c.rating())) { continue; }
         let t = types.entry(type_key(p, &c.s)).or_insert((0, 0, None));
         t.0 += 1;
         if c.feasible {
             t.1 += 1;
-            if t.2.is_none_or(|b| score(c, &o.objective) < score(b, &o.objective)) { t.2 = Some(c); }
+            if t.2.is_none_or(|b| better(c, b, &o.objective)) { t.2 = Some(c); }
         }
     }
     let mut rows: Vec<_> = types.into_iter().collect();
-    rows.sort_by(|a, b| {
-        let f = |r: &TypeCount| r.2.map_or(f64::INFINITY, |c| score(c, &o.objective));
-        f(&a.1).partial_cmp(&f(&b.1)).unwrap_or(std::cmp::Ordering::Equal)
+    rows.sort_by(|a, b| match (a.1.2, b.1.2) {
+        (Some(x), Some(y)) => rank(x, y, &o.objective),
+        (x, y) => x.is_none().cmp(&y.is_none()),   // a type with a feasible design first
     });
     rows
 }
@@ -253,5 +272,36 @@ pub(crate) fn check_sensitivity(var: &str, val: f64) -> Result<(), Error> {
         "pv_degradation" => need((0.0..1.0).contains(&val), "the PV degradation must be at least 0 % and below 100 % per year."),
         "irradiance_scale" | "wind_speed_scale" => need(val > 0.0 && val <= 2.0, "a resource scale must be above 0 and at most 2."),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn design(re: f64, npc: f64, feasible: bool) -> Candidate { Candidate { re, npc, feasible, ..Default::default() } }
+
+    // Rupiah NPCs (1e11 to 1e13) do not outweigh the renewable fraction: the higher fraction ranks first, cost only breaks ties
+    #[test]
+    fn renewable_fraction_ranks_before_cost_in_any_currency() {
+        let (green, cheap) = (design(0.62, 8.0e12, true), design(0.55, 1.5e11, true));
+        assert!(better(&green, &cheap, "re") && !better(&cheap, &green, "re"));
+        assert!(better(&design(0.62, 7.9e12, true), &green, "re"), "equal fractions: the cheaper first");
+        assert!(better(&cheap, &design(0.9, 1.0, false), "re") && !better(&design(0.9, 1.0, false), &cheap, "re"), "feasible first");
+        assert_eq!(rank(&design(0.5, 1.0, false), &design(0.6, 2.0, false), "re"), Ordering::Equal);
+        assert!(better(&cheap, &green, "npc"));
+    }
+
+    // a small system's grid points stay apart (whole kWp merged 0.53 and 1.07 kWp of an 8 kWp range), a large range keeps
+    // its whole-unit key
+    #[test]
+    fn small_grid_points_keep_their_own_keys() {
+        let mut o = OptSettings { pv_min: 0.0, pv_max: 8.0, bess_min: 0.0, bess_max: 10.0, ..Default::default() };
+        let pts: Vec<SizeKey> = linspace(0.0, 8.0, 16).iter().flat_map(|&pv| linspace(0.0, 10.0, 12).into_iter().map(move |b| (pv, b)))
+            .map(|(pv, b)| size_key(&o, &Sizing { pv_kwp: pv, bess_kwh: b, bess_kw: 0.5 * b, ..Default::default() }, None)).collect();
+        assert_eq!(pts.iter().collect::<BTreeSet<_>>().len(), 16 * 12);
+        (o.pv_max, o.bess_max) = (5000.0, 8000.0);
+        let s = Sizing { pv_kwp: 1234.4, bess_kwh: 2000.6, bess_kw: 1000.3, ..Default::default() };
+        assert_eq!(size_key(&o, &s, Some(2)), [1234, 2001, 1000, 0, -1, 2]);
     }
 }

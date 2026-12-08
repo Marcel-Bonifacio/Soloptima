@@ -361,6 +361,8 @@ fn blocks_tracking_inverter_snow_albedo_degradation() {
     iv.pv.inverter_model = "curve".into();
     let pc = prof(&iv);
     assert!((pc.specific_yield / base.specific_yield - 1.0).abs() < 0.01 && peak(&pc.ac_per_kwp) <= 1.0 / iv.pv.dc_ac_ratio + 1e-9, "inverter curve yield");
+    iv.pv.inverter_eff_max = 1.0;   // refused by validation; the curve without a quadratic loss stays a number
+    assert!(!valid(&iv) && yield_of(&iv).is_finite() && yield_of(&iv) > base.specific_yield, "inverter curve of a 100 % peak");
 
     // snow: the monthly model against its formula in one month; the hourly cover model sheds snow only in warm or bright hours
     let mut sn = q.clone();
@@ -391,4 +393,22 @@ fn blocks_tracking_inverter_snow_albedo_degradation() {
     let mut dg = q.clone();
     dg.pv.degradation_model = "linear".into();
     assert!((pv_degradation_factor(&dg.pv, 11) - (1.0 - 10.0 * dg.pv.degradation)).abs() < 1e-15, "linear degradation in year 11");
+}
+
+#[test]
+fn weather_dni_with_the_sun_low() {
+    // A file with DNI and DHI: in hours with the sun below 5 deg at mid-hour its DNI reaches a tracker facing the sun, so
+    // taking it out of those hours lowers the yield (before, they were all diffuse); the higher hours keep their split
+    let mut q = make_project(-2.5, 115.5);
+    q.pv.mount = "tracker".into();
+    q.pv.backtracking = false;
+    q.pv.row_shading = false;
+    let cz: Vec<f64> = (0..HOURS).map(|i| soloptima_engine::solar::sun_at(&q, i).cos_zenith).collect();
+    q.wx.dhi = q.wx.ghi.iter().map(|g| 0.3 * g).collect();
+    q.wx.dni = (0..HOURS).map(|i| 0.7 * q.wx.ghi[i] / cz[i].max(0.0872)).collect();
+    let low: Vec<usize> = (0..HOURS).filter(|&i| q.wx.ghi[i] > 0.0 && cz[i] > 0.0 && cz[i] <= 0.0872).collect();
+    let mut dark = q.clone();
+    for &i in &low { dark.wx.dni[i] = 0.0; }
+    let (with, without) = (yield_of(&q), yield_of(&dark));
+    assert!(low.len() > 100 && with > without * 1.002, "{} low-sun hours: {with} with their DNI, {without} without", low.len());
 }

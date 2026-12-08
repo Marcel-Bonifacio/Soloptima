@@ -18,7 +18,7 @@ use crate::json::{fmt_g, Error, Value};
 use crate::model::Project;
 use crate::pv::{clearsky_pv_per_kwp, compute_pv_profile, wind_per_turbine};
 use crate::sim::{clamp, comparison_to_json, compare, mx, result_to_json, simulate};
-use eval::{cand_json, check_sensitivity, linspace, score, size_key, type_key, type_label, Candidate, SENS_VARS};
+use eval::{better, cand_json, check_sensitivity, linspace, rank, size_key, type_key, type_label, Candidate, SENS_VARS};
 use search::{search, Inputs, SearchOut};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
@@ -157,6 +157,7 @@ pub fn parse_opt_settings(v: &Value, p: &Project) -> Result<OptSettings, Error> 
     o.sens_var = v.gets("sens_var", "");
     o.sens_values = v.getv("sens_values");
     if o.sens_values.len() > 20 { return Err(Error("At most 20 sensitivity values.".into())); }
+    if !o.sens_values.iter().all(|x| x.is_finite()) { return Err(Error("Sensitivity values must be numbers.".into())); }
     for &x in &o.sens_values { check_sensitivity(&o.sens_var, x)?; }
     o.algorithm = v.gets("algorithm", &o.algorithm);
     if !["grid", "pso", "mopso", "hshoa"].contains(&o.algorithm.as_str()) { o.algorithm = "grid".into(); }
@@ -303,6 +304,9 @@ fn map_on(o: &OptSettings) -> bool { !o.map_x.is_empty() && !o.map_y.is_empty() 
 fn inputs(p: &Project, o: &OptSettings) -> Result<Inputs, Error> {
     // Turbines (and the EMS's wind forecast) need the output per turbine
     let needs_wind = p.dg.strategy == "predictive" || p.wind.units > 0 || o.wind_max > 0;
+    // a search over turbine counts builds turbines the project may not have: their inputs are checked here (validate_project
+    // checks them only with turbines)
+    if o.wind_max > 0 { crate::validate::validate_wind(&p.wind)?; }
     let prof = compute_pv_profile(p)?;
     Ok(Inputs {
         pv: prof.ac_per_kwp,
@@ -356,9 +360,9 @@ fn run(p0: &Project, o: &OptSettings, prog: &Progress) -> Result<Value, Error> {
     let mut feas: Vec<Candidate> = Vec::new();
     let mut seen = BTreeSet::new();   // de-duplicate revisited points
     for c in main.grid.iter().chain(&main.refined) {
-        if c.feasible && seen.insert(size_key(&c.s, c.rating())) { feas.push(c.clone()); }
+        if c.feasible && seen.insert(size_key(o, &c.s, c.rating())) { feas.push(c.clone()); }
     }
-    cxxsort::sort(&mut feas, |a, b| score(a, &o.objective) < score(b, &o.objective));
+    cxxsort::sort(&mut feas, |a, b| better(a, b, &o.objective));
     out.set("ranked", feas.iter().take(100).map(cand_json).collect::<Vec<_>>());
     out.set("n_feasible", feas.len());
     out.set("n_evaluated", main.grid.len() + main.refined.len());
@@ -407,7 +411,7 @@ fn run(p0: &Project, o: &OptSettings, prog: &Progress) -> Result<Value, Error> {
         }
         out.set("at_boundary", edge);
         let pb = b.rating().map(|k| rated(p0, &o.gen_ratings[k]));
-        let full = simulate(pb.as_ref().unwrap_or(p0), &inp.sim(None), &b.s, true)?;
+        let full = simulate(pb.as_ref().unwrap_or(p0), &inp.sim(main.fc.as_ref().map(|f| f as _)), &b.s, true)?;
         out.set("best_detail", result_to_json(&full, true));
         out.set("comparison", comparison_to_json(&compare(&full, &main.base)));
     } else {
@@ -471,7 +475,7 @@ fn two_way_map(p0: &Project, o: &OptSettings, prog: &Progress, inp: &Inputs, mai
             if fixed {
                 let (base, cands) = search::evaluate_sizes(&p, inp, o, prog, &sizes)?;
                 let win = cands.iter().enumerate().filter(|c| c.1.feasible)
-                    .min_by(|a, b| score(a.1, &o.objective).partial_cmp(&score(b.1, &o.objective)).unwrap_or(std::cmp::Ordering::Equal));
+                    .min_by(|a, b| rank(a.1, b.1, &o.objective));
                 cell.set("best", win.map_or(Value::Null, |w| cand_json(w.1)));
                 cell.set("type", win.map_or(Value::Null, |w| designs[w.0].0.as_str().into()));
                 cell.set("npc", cands.iter().map(|c| c.npc).collect::<Vec<_>>());

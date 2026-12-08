@@ -74,8 +74,12 @@ fn an_expensive_grid_only_backs_the_gensets_up() {
     let r = run(&q, HYB, true);
     check(&q, &r);
     let y = &r.years[0];
-    assert!(y.grid_import < 1e-6, "the fleet covers the load, so a dearer grid is not used ({} kWh)", y.grid_import);
-    assert!(y.gen_kwh > 0.0);
+    // The fleet covers the load; the dearer grid takes only residuals too small to be worth a unit, which would burn the fuel
+    // of its whole minimum output for them
+    let h = r.hourly.as_ref().unwrap();
+    let small = q.dg.unit_kw * q.dg.min_load / 5.0;
+    assert!((0..HOURS).all(|t| h.grid_import[t] < small), "imports only below {small} kW");
+    assert!(y.grid_import < 1e-4 * y.gen_kwh && y.gen_kwh > 0.0, "grid {} kWh, gensets {} kWh", y.grid_import, y.gen_kwh);
     // the grid's spare import is reserve: fewer unit-hours than the same plant islanded
     let mut island = q.clone();
     island.grid.enabled = false;

@@ -33,6 +33,20 @@ fn clipping_falls_as_the_modules_degrade() {
     assert!(got > old.years[y as usize - 1].pv_avail * 1.005, "clipping comes back");
 }
 
+/// PV that the project outlives is replaced at its capex, and the new modules start their degradation again
+#[test]
+fn replaced_pv_starts_new() {
+    let mut p = example();
+    (p.pv.degradation, p.econ.pv_life, p.econ.lifetime) = (0.01, 10.0, 15);
+    let prof = compute_pv_profile(&p).unwrap();
+    let s = Sizing { pv_kwp: 30000.0, ..Default::default() };
+    let si = SimInput { pv_per_kwp: &prof.ac_per_kwp, pv_clip_per_kwp: &prof.clip_per_kwp, pv_cs_per_kwp: &[], wind_per_turbine: &[], forecast: None };
+    let r = simulate(&p, &si, &s, false).unwrap();
+    let pv = |y: usize| r.years[y - 1].pv_avail;
+    assert!(r.years[9].c_replace > 0.0 && pv(10) < pv(1) * 0.92, "replaced in year 10, after nine years of fade");
+    assert!((pv(11) / pv(1) - 1.0).abs() < 1e-12 && (pv(15) / pv(5) - 1.0).abs() < 1e-12, "the new modules from year 11: {} {}", pv(11), pv(1));
+}
+
 /// The PCS is replaced with the PV inverters; each genset start costs its price
 #[test]
 fn pcs_replacement_and_start_cost() {

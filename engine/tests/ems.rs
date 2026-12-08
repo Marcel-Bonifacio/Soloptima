@@ -5,7 +5,7 @@
 #![allow(clippy::approx_constant)]   // 6.283 and 3.1416 are the test inputs of the C++ self-tests, kept as written
 use soloptima_engine::ems::day_ahead_schedule;
 use soloptima_engine::pv::{clearsky_ghi, clearsky_pv_per_kwp, compute_pv_profile};
-use soloptima_engine::sim::{simulate, SimInput, SimResult, Sizing};
+use soloptima_engine::sim::{plan_input, simulate, Fleet, FuelTable, GensetCost, PerfectForecast, SimInput, SimResult, Sizing};
 use soloptima_engine::weather::{epoch_h_to_iso, iso_to_epoch_h};
 use soloptima_engine::*;
 
@@ -273,4 +273,54 @@ fn day_ahead_schedule_with_a_grid() {
     let c = day_ahead_schedule(&p, &SZ, &fc, 0.5, 1.0, "", 24).unwrap();
     assert!(c.at("rows").idx(0).at("grid_kw").is_null());
     assert_eq!(c.at("rows").dump(), b.at("rows").dump().replace(",\"export_kw\":0", "").replace(",\"grid_kw\":0", ""));
+}
+
+/// The predictive EMS charges what it planned and no more. The plan charges 100 kW in the first hour; the one 1000 kW unit runs
+/// at its 300 kW minimum, so 100 kW of the 800 kW PV is left over for the battery: that is the planned charge, and the unit
+/// stays at its minimum (it charged 100 kW more on top before).
+#[test]
+fn predictive_charge_counts_pv_the_genset_minimum_displaces() {
+    let mut p = Project::default();
+    p.load_kw = vec![1000.0; HOURS];
+    p.dg.strategy = "predictive".into();
+    (p.bess.rte, p.bess.soc_min, p.bess.soc_init) = (1.0, 0.0, 0.1);
+    // levels of 100 kWh, a short horizon and a small terminal value: the plan takes the 100 kW the minimum loading gives free
+    // each hour, and charging more would cost fuel
+    (p.ems.soc_levels, p.ems.horizon, p.ems.terminal_value) = (11, 4, 0.1);
+    p.econ.lifetime = 1;
+    let pv = vec![0.8; HOURS];
+    let fc = PerfectForecast::new(&pv, &p.load_kw, &[]);
+    let s = Sizing { pv_kwp: 1000.0, bess_kwh: 1000.0, bess_kw: 200.0, wind_units: 0.0, gen_units: None };
+    let si = SimInput { pv_per_kwp: &pv, pv_clip_per_kwp: &[], pv_cs_per_kwp: &[], wind_per_turbine: &[], forecast: Some(&fc) };
+    let r = simulate(&p, &si, &s, true).unwrap();
+    let h = r.hourly.as_ref().unwrap();
+    assert!((h.soc_target[0] - 0.2).abs() < 1e-12, "the plan charges one level: {}", h.soc_target[0]);
+    let gen = h.gen_to_load[0] + h.gen_to_bess[0] + h.gen_dump[0];
+    assert!((gen - 300.0).abs() < 1e-9 && h.gen_to_bess[0].abs() < 1e-9, "genset {gen} kW, {} kW of it to the battery", h.gen_to_bess[0]);
+    assert!((h.pv_to_load[0] - 700.0).abs() < 1e-9 && (h.pv_to_bess[0] - 100.0).abs() < 1e-9, "PV {} kW to the load, {} kW to the battery",
+            h.pv_to_load[0], h.pv_to_bess[0]);
+    assert!((h.soc[0] - h.soc_target[0]).abs() < 1e-12, "SOC {} against the plan's {}", h.soc[0], h.soc_target[0]);
+}
+
+/// The plan's genset costs are those of the year planned: fuel and O&M escalated and the carbon price on the fuel, the cost per
+/// litre the grid's merit order uses that year. Year 1 without a carbon price keeps the project's own prices.
+#[test]
+fn plan_costs_follow_the_year() {
+    let mut p = Project::default();
+    let fuel = FuelTable::new(&p.dg).unwrap();
+    let i0 = plan_input(&p, &fuel);
+    let mut i1 = i0.clone();
+    i1.set_year(&p, &fuel, 1);
+    assert_eq!((i1.fuel_price, i1.om_unit_hour, i1.om_kwh, i1.om_f, i1.terminal_per_kwh),
+               (i0.fuel_price, i0.om_unit_hour, i0.om_kwh, i0.om_f, i0.terminal_per_kwh));
+    (p.econ.fuel_escalation, p.econ.om_escalation, p.econ.carbon_price_t) = (0.05, 0.03, 40.0);
+    let mut i8 = plan_input(&p, &fuel);
+    i8.set_year(&p, &fuel, 8);
+    let (per_l, om) = (p.econ.fuel_price * 1.05f64.powi(7) + p.econ.co2_kg_per_l * 0.04, 1.03f64.powi(7));
+    assert!((i8.fuel_price - per_l).abs() < 1e-12, "fuel {} against {per_l}", i8.fuel_price);
+    assert!((i8.om_unit_hour - p.econ.diesel_om_unit_hour * om).abs() < 1e-12 && (i8.om_kwh - p.econ.diesel_om_kwh * om).abs() < 1e-12);
+    let fleet = Fleet::new(&p.dg, &p.econ).unwrap();
+    assert_eq!(GensetCost::of_year(&p.econ, &fleet.groups[0], 8).per_l, i8.fuel_price);
+    let term = p.ems.terminal_value * i8.eta * (fuel.at(0.75) / 0.75 * per_l + p.econ.diesel_om_kwh * om);
+    assert!((i8.terminal_per_kwh - term).abs() < 1e-12 && i8.terminal_per_kwh > i0.terminal_per_kwh);
 }

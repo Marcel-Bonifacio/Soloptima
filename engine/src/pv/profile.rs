@@ -33,6 +33,9 @@ pub fn compute_pv_profile_groups(p: &Project, groups: &[ArrayGroup], detail: boo
         q.tilt = g.tilt;
         q.edge_share = g.edge_share(pv);
         if let Some(s) = g.slope { (q.ground_slope, q.ground_slope_azimuth) = (s[0], if s[1].is_finite() { s[1] } else { g.azimuth }); }   // both faces of east-west pairs on one ground
+        // east-west pairs stand ridge to ridge at twice the pitch of the GCR (fill.js): the ridge of the next pair is the edge that
+        // shades a face and bounds its sky, as the top of a row of one orientation at that pitch would
+        if g.east_west { q.gcr = pv.gcr / 2.0; }
         // a canopy is one plane of tables: nothing stands in front of a table, and the ground under it is shaded. With edge
         // rows on, the back of a bifacial canopy sees the ground as one open row of the canopy's width does; else nothing.
         if g.canopy {
@@ -137,7 +140,9 @@ pub fn compute_pv_profile_groups(p: &Project, groups: &[ArrayGroup], detail: boo
         s_mppt += p_dc;
         let p_inv = if inv_curve {   // AC output y of DC input x, both per unit of the AC rating: x = y + k0 + k2 y^2
             let x = p_dc / ac_max;
-            if x > kinv[0] { ((1.0 + 4.0 * kinv[1] * (x - kinv[0])).sqrt() - 1.0) / (2.0 * kinv[1]) * ac_max } else { 0.0 }
+            if x <= kinv[0] { 0.0 }
+            else if kinv[1] > 0.0 { ((1.0 + 4.0 * kinv[1] * (x - kinv[0])).sqrt() - 1.0) / (2.0 * kinv[1]) * ac_max }
+            else { (x - kinv[0]) * ac_max }   // no loss growing with the load (a peak of 100 %): the root's limit
         } else {
             p_dc * pv.inverter_eff
         };

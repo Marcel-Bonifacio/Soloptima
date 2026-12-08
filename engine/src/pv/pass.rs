@@ -201,6 +201,10 @@ pub(crate) fn array_pass(p: &Project, pv: &PVParams, near: Option<&NearShading>,
             }
             dni = min(dni, s.extra_normal);
             dhi = ghi - dni * cz;
+        } else if have_split && cz > 0.0 {
+            // the sun below 5 deg at mid-hour: (GHI - DHI) / cos(zenith) is no use, but the file's own DNI is, within E0 and GHI
+            dni = min(max(0.0, w.dni[i] * irr_k), min(s.extra_normal, ghi / cz));
+            dhi = ghi - dni * cz;
         }
         out.m_dhi[mo] += dhi;
         let alb = if monthly_albedo { pv.albedo_monthly[mo] } else { pv.albedo };

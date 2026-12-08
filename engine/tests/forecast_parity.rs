@@ -57,7 +57,7 @@ fn forecasters_match_cpp() {
     for m in load_forecast_methods() { bad.extend(check(&format!("load {}", m.id), &SeriesForecaster::new(m.id, &p.load_kw, &[], 0.2, 67890), fx.at("load").at(m.id), &format!("load/{}", m.id), &mut upd)); }
     bad.extend(check("unknown pv method", &SeriesForecaster::new("nonsense", &pv, &cs, 0.15, 1), fx.at("unknown_pv"), "unknown_pv", &mut upd));
     let pw = project(&[&Value::parse(r#"{"wind":{"units":3,"rated_kw":2000}}"#).unwrap()]);
-    bad.extend(check("wind ets", &SeriesForecaster::new("ets", &wind_per_turbine(&pw).unwrap(), &[], 0.15, 24680), fx.at("wind_ets"), "wind_ets", &mut upd));
+    bad.extend(check("wind ets", &SeriesForecaster::new("ets", &wind_per_turbine(&pw).unwrap(), &[], 0.15, 24680).at_most_peak(), fx.at("wind_ets"), "wind_ets", &mut upd));
     bless::write("tests/fixtures/forecast.json", upd);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

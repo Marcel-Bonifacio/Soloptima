@@ -186,6 +186,8 @@ impl<'de> Deserialize<'de> for Value {
 /// C's `%.{prec}g`
 pub fn fmt_g(d: f64, prec: usize) -> String {
     if d == 0.0 { return if d.is_sign_negative() { "-0".into() } else { "0".into() }; }
+    if d.is_nan() { return "nan".into(); }
+    if d.is_infinite() { return if d < 0.0 { "-inf".into() } else { "inf".into() }; }
     let e = format!("{:.*e}", prec - 1, d);   // d.ddddde[-]x, correctly rounded
     let (mant, exp) = e.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();
@@ -372,5 +374,16 @@ impl Parser<'_> {
             Some((d, n)) => { self.p += n; Ok(Value::Num(d)) }
             None => Err(self.fail("unexpected character")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_g_prints_what_printf_prints_also_when_not_finite() {
+        assert_eq!((fmt_g(0.5, 6), fmt_g(1234567.0, 6), fmt_g(-1e-5, 6), fmt_g(-0.0, 6)), ("0.5".into(), "1.23457e+06".into(), "-1e-05".into(), "-0".into()));
+        assert_eq!((fmt_g(f64::INFINITY, 6), fmt_g(f64::NEG_INFINITY, 15), fmt_g(f64::NAN, 17)), ("inf".into(), "-inf".into(), "nan".into()));
     }
 }

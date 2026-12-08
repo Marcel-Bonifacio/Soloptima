@@ -1,6 +1,6 @@
 //! `run_finance`: the tariff solver and the JSON answer (src/finance.cpp).
 use super::compute::{compute, Out};
-use super::{fx, FinSim, FinanceParams};
+use super::{fx, npv, FinSim, FinanceParams};
 use crate::json::{num_or_null, Value};
 use crate::model::Project;
 
@@ -15,8 +15,11 @@ pub fn run_finance(p: &Project, f: &FinanceParams, h: &FinSim, b: &FinSim, tarif
         let metric = |s: f64| {
             let o = compute(p, f, h, b, s);
             // in a partnership flip the equity target is the sponsor's return
-            let x = if f.solve_for == "project" { o.proj_irr } else if f.flip() { o.sp_irr } else { o.eq_irr };
-            if x.is_finite() { x } else { -1.0 }
+            let (x, cf) = if f.solve_for == "project" { (o.proj_irr, &o.proj_cf) } else if f.flip() { (o.sp_irr, &o.sp_cf) } else { (o.eq_irr, &o.eq_cf) };
+            // no IRR: below target when the flows never pay back, above it when they are still worth more than nothing at the top
+            // of the IRR bracket, as when DSCR-sized debt covers the whole cost and no equity is left at stake. Taking that case
+            // as below target made the metric fall back past a tariff that reaches the target, and the doubling stepped over it.
+            if x.is_finite() { x } else if npv(cf, 10.0) > 0.0 { f64::INFINITY } else { -1.0 }
         };
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
         let mut m_hi = metric(hi);

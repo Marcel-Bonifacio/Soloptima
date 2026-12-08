@@ -5,10 +5,10 @@ import assert from 'node:assert/strict';
 import { cleanItem, cleanRemoved, orientationOf, layoutUsed, crossSlope, rectOf, rectCorners, alignedAzimuth, itemLabel, followPath, importedItems } from '../src/lib/layout/items.js';
 import { fillLayout, keepOnly, alignShift, shadeFreeGcr, tableSize, rowsOf } from '../src/lib/layout/fill.js';
 import { parseCoords, toDMS, km, wrapLon } from '../src/lib/layout/coords.js';
-import { localProjector } from '../src/lib/layout/geometry.js';
+import { localProjector, metresPerDegree } from '../src/lib/layout/geometry.js';
 
 // a 200 x 150 m PV area near the equator, from local metres
-const lat0 = -8.5, lon0 = 115.2, ky = 110574, kx = 111320 * Math.cos(lat0 * Math.PI / 180);
+const lat0 = -8.5, lon0 = 115.2, [kx, ky] = metresPerDegree(lat0);
 const ll = ([x, y]) => [lat0 + y / ky, lon0 + x / kx];
 const rect = (x0, y0, x1, y1) => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(ll);
 const project = (polygons, extra = {}) => ({
@@ -171,6 +171,23 @@ test('the 3D view: faces of the layout, the sun, shadows and the camera', async 
   assert.ok(list.length > S.faces.length && list.every((p) => p.pts.every(([x, y]) => isFinite(x) && isFinite(y)) && /^#[0-9a-f]{6}$/.test(p.fill)));
 });
 
+test('the 3D view: a canopy and a steep roof face are one plane of tables, not a sawtooth', async () => {
+  const { sceneOf } = await import('../src/lib/layout/scene.js');
+  // every corner of every table on the plane z = c - y tan(tilt) of tables facing north (to the cm the saved corners keep); the
+  // rows step down to the north
+  const plane = (site, tilt) => {
+    const P = project([site]);
+    P.layout.result = fillLayout(P).result;
+    const t = sceneOf(P).faces.filter((f) => f.kind === 'table'), k = Math.tan(tilt * Math.PI / 180), c = t.flatMap((f) => f.pts.map(([, y, z]) => z + y * k));
+    return { rows: new Set(t.map((f) => Math.round(f.pts[0][2] * 100))).size, spread: Math.max(...c) - Math.min(...c) };
+  };
+  const canopy = plane({ type: 'site', latlngs: rect(0, 0, 60, 40), canopy: true, tilt: 20, azimuth: 0, h0: 3 }, 20);
+  assert.ok(canopy.rows >= 3 && canopy.spread < 0.02, `canopy rows ${canopy.rows}, off the plane by ${canopy.spread} m`);
+  // a roof face of 60° (its slope kept at most 45°, as roofArrays gives it): the tables on the face, not on a 45° plane
+  const roof = plane({ type: 'site', latlngs: rect(0, 0, 60, 40), base: 6, canopy: true, rooftop: true, tilt: 60, azimuth: 0, slope: 45, slope_azimuth: 0, h0: 0.15 }, 60);
+  assert.ok(roof.rows >= 3 && roof.spread < 0.02, `roof rows ${roof.rows}, off the plane by ${roof.spread} m`);
+});
+
 test('the 3D view: stations, inverters, cable routes, table colours and picking', async () => {
   const { sceneOf, sunOf, cameraOf, drawList, pickFace } = await import('../src/lib/layout/scene.js');
   const { inverterBlocks, autoPlace } = await import('../src/lib/equip/blocks.js');
@@ -274,6 +291,43 @@ test('the 3D view on the map: the square of imagery, its corners in the scene an
   const list = drawList(S, sunOf(-8.5, 5, 12), cameraOf(180, 60, S.size * 2.4, 800, 600), null, true);
   assert.equal(list.filter((p) => p.line === 'area').length, nArea);
   assert.ok(list.some((p) => p.shadow));
+});
+
+test('the 3D view: tables of no area, the ground under a slope, concave quads and picking under perspective', async () => {
+  const { sceneOf, meshOf, floorOf, cameraOf, pickFace } = await import('../src/lib/layout/scene.js');
+  const { groundBox, groundCorners } = await import('../src/lib/layout/ground.js');
+  // a layout result of an older version, without table_area: its tables are drawn, and still with another item dragged
+  const P = project([{ type: 'site', latlngs: rect(0, 0, 60, 40) }, { type: 'obstacle', kind: 'building', height: 6, latlngs: rect(80, 0, 90, 10) }]);
+  P.layout.result = fillLayout(P).result;
+  const n = P.layout.result.tables.length, { table_area, ...old } = P.layout.result;
+  assert.ok(n > 0 && table_area);
+  P.layout.result = old;
+  const tables = (S) => S.faces.filter((f) => f.kind === 'table').length;
+  assert.equal(tables(sceneOf(P)), n);
+  assert.equal(tables(sceneOf(P, null, { skip: 1 })), n);
+  assert.equal(tables(sceneOf(P, null, { only: 1, pr: sceneOf(P).pr })), 0, 'not with an item drawn alone');
+  // a sloped area reaches below the level ground: the plain ground and the image lie under its lowest point
+  const Q = project([{ type: 'site', latlngs: rect(0, 0, 200, 150), slope: 5, slope_azimuth: 0 }]);
+  Q.layout.result = fillLayout(Q).result;
+  const S = sceneOf(Q), z0 = floorOf(S), m = meshOf(S, null, false, false), f32 = new Float32Array(m.buffer);
+  assert.ok(z0 < -5 && S.faces.every((f) => f.pts.every((p) => p[2] >= z0)));
+  assert.ok(Math.abs(f32[2 + 2] - (z0 - 0.05)) < 1e-4, 'the plain ground under the lowest face');
+  const c = groundCorners(groundBox(S), S.pr, z0 - 0.02);
+  assert.ok(c.every((p) => p[2] < z0 && p[2] > z0 - 0.05), 'the image between the lowest face and the plain ground');
+  assert.equal(floorOf({ faces: [{ pts: [[0, 0, 3]] }] }), 0);
+  // a concave quad (a dart, 6 m²) is cut into triangles that cover it, not fanned into its hull
+  const dart = { faces: [{ kind: 'area', pts: [[0, 0, 1], [2, 1, 1], [4, 0, 1], [2, 4, 1]] }], lines: [], struts: [], size: 10 };
+  const d = meshOf(dart, null, false, false, false), nd = new Uint32Array(d.buffer, 0, 1)[0], g = new Float32Array(d.buffer);
+  const at = (k) => [g[2 + 6 * k], g[2 + 6 * k + 1]];
+  let sum = 0;
+  for (let k = 0; k < nd; k += 3) { const [a, b, e] = [at(k), at(k + 1), at(k + 2)]; sum += Math.abs((b[0] - a[0]) * (e[1] - a[1]) - (b[1] - a[1]) * (e[0] - a[0])) / 2; }
+  assert.equal(nd, 6);
+  assert.ok(Math.abs(sum - 6) < 1e-6, `the triangles cover the dart once (${sum} m²)`);
+  // a long strip 1 m up, reaching far from the camera, over a small face on the ground far off: the strip is in front
+  const strip = { kind: 'area', pts: [[-5, -20, 1], [5, -20, 1], [5, 400, 1], [-5, 400, 1]] }, low = { kind: 'table', pts: [[-1, 199, 0], [1, 199, 0], [1, 201, 0], [-1, 201, 0]] };
+  const cam = cameraOf(180, 20, 50, 800, 600), p = cam.to2d([0, 200, 0]);
+  assert.equal(pickFace({ faces: [strip, low] }, cam, p[0], p[1]), strip);
+  assert.equal(pickFace({ faces: [low, strip] }, cam, p[0], p[1]), strip);
 });
 
 test('solids: pitched roofs, crowns and the PV areas on a roof match the shading geometry', async () => {

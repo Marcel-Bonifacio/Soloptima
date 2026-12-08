@@ -1,0 +1,31 @@
+# Records the parity fixtures again after a deliberate change of the engine's answers (engine/tests/fixtures/README.md), on
+# the same macOS machine as the Check workflow, since other platforms round a few values differently in the last digit.
+# Push the change to a branch named fixtures/... (or run this from the Actions tab), read the diff in the log, then download
+# the "fixtures" artifact over engine/tests/fixtures and commit it with the change that moved it.
+name: Fixtures
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fixtures/**']
+permissions:
+  contents: read
+jobs:
+  record:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Record
+        run: SOLOPTIMA_BLESS=1 cargo test -p soloptima-engine --locked --no-fail-fast -- --test-threads=1   # several tests write opt.json
+      - name: Check the recorded answers
+        run: cargo test -p soloptima-engine --locked
+      - name: What moved
+        if: always()
+        run: git diff --stat -- engine/tests/fixtures && git diff -U0 -- engine/tests/fixtures | cut -c1-300 | head -400
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+        if: always()
+        with:
+          name: fixtures
+          path: engine/tests/fixtures

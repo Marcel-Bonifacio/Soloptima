@@ -41,23 +41,27 @@ pub(super) fn inputs(f: &SeriesForecaster, issue: i32, tgt: i32, inp: &mut [f64;
     (inp[8], inp[9]) = sin_cos(doy);
 }
 
-/// The weights at the start of each month (12 snapshots), trained with Adam on mini-batches of 32
+/// The weights for each month (12 snapshots), each trained from new with Adam on mini-batches of 32
 pub(super) fn train(f: &SeriesForecaster, seed: u32) -> Vec<Vec<f64>> {
     let mut rng = Mt19937::new(seed ^ 0x9e37_79b9);
     let mut nd = Normal::default();
     let (mut w, mut m, mut v, mut g) = (vec![0.0; NP], vec![0.0; NP], vec![0.0; NP], vec![0.0; NP]);
-    // He initialisation
-    for i in 0..NH * NI { w[i] = nd.sample(&mut rng) * (2.0 / NI as f64).sqrt(); }
-    for i in 0..NH * NH { w[W2 + i] = nd.sample(&mut rng) * (2.0 / NH as f64).sqrt(); }
-    for i in 0..NH { w[W3 + i] = nd.sample(&mut rng) * (1.0 / NH as f64).sqrt(); }
-    w[B3] = 1.0;   // output bias starts at y = 1
     const LEADS: [i32; 12] = [0, 1, 2, 3, 6, 9, 12, 18, 24, 30, 36, 42];
     let (lr, b1, b2, eps): (f64, f64, f64, f64) = (3e-3, 0.9, 0.999, 1e-8);
-    let mut step: i64 = 0;
     let mut snaps = Vec::with_capacity(12);
     let mut samples: Vec<([f64; NI], f64)> = Vec::with_capacity(330 * 24 * 3);
     let (mut h1, mut h2) = ([0.0; NH], [0.0; NH]);
     for mo in 0..12 {
+        // A new network and optimiser each month: one carried on from the month before has trained on most of this month's
+        // hours (its window wraps round the year to them), so its skill here would be partly in-sample. He initialisation.
+        w.fill(0.0);
+        m.fill(0.0);
+        v.fill(0.0);
+        for i in 0..NH * NI { w[i] = nd.sample(&mut rng) * (2.0 / NI as f64).sqrt(); }
+        for i in 0..NH * NH { w[W2 + i] = nd.sample(&mut rng) * (2.0 / NH as f64).sqrt(); }
+        for i in 0..NH { w[W3 + i] = nd.sample(&mut rng) * (1.0 / NH as f64).sqrt(); }
+        w[B3] = 1.0;   // output bias starts at y = 1
+        let mut step: i64 = 0;
         // training window: targets in the 330 days before this month (cyclic year = the previous year's data)
         samples.clear();
         let start = MONTH_START[mo] * 24;
@@ -71,8 +75,7 @@ pub(super) fn train(f: &SeriesForecaster, seed: u32) -> Vec<Vec<f64>> {
                 samples.push((inp, f.y[tw]));
             }
         }
-        let epochs = if mo == 0 { 8 } else { 2 };   // warm start after the first month
-        for _ in 0..epochs {
+        for _ in 0..8 {
             rng.shuffle(&mut samples);
             let mut b0 = 0;
             while b0 < samples.len() {

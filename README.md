@@ -27,6 +27,10 @@ Soloptima simulates every hour of the project life, searches for the lowest-cost
 
 Everything runs on your own computer. There is no account and no cloud service, projects are plain files on disk, and the app tells you when a new version is out.
 
+## What's new in 2.2.1
+
+Fixes from a full review of 2.2.0. Some results change on purpose: trackers on a tilted axis, east-west tables, the predictive EMS and the optimiser's renewable-fraction objective among them. The [release notes](https://github.com/Marcel-Bonifacio/Soloptima/releases/tag/v2.2.1) list every change.
+
 ## What's new in 2.2.0
 
 - A native 3D view of the site on your graphics card, on top of the satellite map, with fourteen roof and building shapes that shade the PV exactly as drawn.

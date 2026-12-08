@@ -61,8 +61,9 @@ pub fn write_error(e: &std::io::Error) -> Error {
     Error(format!("Cannot write a file in the data folder: {why}."))
 }
 
-/// Writes to a new, exclusively created temporary file next to the target (never through a name or link placed there), then
-/// renames it over the target. The .tmp ending lets Clear cache find leftovers.
+/// Writes to a new, exclusively created temporary file next to the target (never through a name or link placed there), syncs it
+/// to the disk, then renames it over the target: a power cut just after a save leaves the old file or the new one, never an
+/// empty one. The ".<name>.<6 characters>.tmp" name lets Clear cache find leftovers (`is_temp_name`).
 pub fn write_atomic(p: &Path, text: &str) -> Result<(), Error> {
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = p.parent().unwrap_or_else(|| Path::new(""));
@@ -80,14 +81,25 @@ pub fn write_atomic(p: &Path, text: &str) -> Result<(), Error> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => { attempt += 1; continue; }
             Err(e) => return Err(write_error(&e)),
         };
-        let written = f.write_all(text.as_bytes()).and_then(|()| f.flush());
+        let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
         drop(f);
         if let Err(e) = written {   // disk full or no access: keep the existing file
             let _ = fs::remove_file(&tmp);
             return Err(write_error(&e));
         }
-        return fs::rename(&tmp, p).map_err(|e| { let _ = fs::remove_file(&tmp); write_error(&e) });
+        fs::rename(&tmp, p).map_err(|e| { let _ = fs::remove_file(&tmp); write_error(&e) })?;
+        // POSIX: the rename lasts only once the folder is synced too (best effort; NTFS journals it on Windows)
+        #[cfg(unix)]
+        if let Ok(d) = fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) { let _ = d.sync_all(); }
+        return Ok(());
     }
+}
+
+/// A temporary file of `write_atomic`: ".<name>.<6 letters or digits>.tmp"
+pub fn is_temp_name(n: &str) -> bool {
+    let Some(s) = n.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) else { return false };
+    let b = s.as_bytes();
+    b.len() >= 8 && b[b.len() - 7] == b'.' && b[b.len() - 6..].iter().all(u8::is_ascii_alphanumeric)
 }
 
 /// A file in the data folder: a regular file of sane size, never read through a link (the folder may come from elsewhere)

@@ -66,7 +66,7 @@ impl Forecaster {
     pub fn new(m: &EmsParams, pv_act: &[f64], pv_cs: &[f64], load: &[f64], wind: &[f64]) -> Forecaster {
         // Wind has no deterministic daily shape: exponential smoothing with short-lead persistence (or perfect).
         let wind = if wind.iter().any(|&x| x > 0.0) {
-            Some(SeriesForecaster::new(if m.pv_forecast == "perfect" { "perfect" } else { "ets" }, wind, &[], m.noise_sigma, 24680))
+            Some(SeriesForecaster::new(if m.pv_forecast == "perfect" { "perfect" } else { "ets" }, wind, &[], m.noise_sigma, 24680).at_most_peak())
         } else { None };
         Forecaster {
             pv: SeriesForecaster::new(&m.pv_forecast, pv_act, pv_cs, m.noise_sigma, 12345),

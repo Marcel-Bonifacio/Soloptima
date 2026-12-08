@@ -71,8 +71,8 @@ fn project(example: &str, patch: &str, ops: &[Value]) -> Project {
 fn every_case_gives_the_cpp_profile_bit_for_bit() {
     let fx = fixture();
     let example = example_text();
-    let mut failed = Vec::new();
-    for c in fx.at("cases").arr() {
+    let (mut failed, mut upd) = (Vec::new(), Vec::new());
+    for (i, c) in fx.at("cases").arr().iter().enumerate() {
         let name = c.at("name").str();
         let p = project(&example, c.at("patch").str(), c.at("ops").arr());
         let detail = c.getb("detail", false);
@@ -91,15 +91,25 @@ fn every_case_gives_the_cpp_profile_bit_for_bit() {
         }
         let months: Vec<f64> = [&prof.m_ghi, &prof.m_dhi, &prof.m_tamb, &prof.m_poa, &prof.m_eff, &prof.m_dc, &prof.m_avail].iter().flat_map(|m| m.iter().copied()).collect();
         let shade = fnv(&prof.table_shade) + &fnv(&prof.near_max) + &fnv(&prof.near_median);
-        for (key, got) in [("ac", fnv(&prof.ac_per_kwp)), ("poa", fnv(&prof.poa)), ("tcell", fnv(&prof.tcell)), ("ghi", fnv(&prof.ghi_local)),
-                           ("monthly", fnv(&months)), ("shade", shade), ("json", fnv_text(&pv_json(&prof).dump()))] {
+        let hashes = [("ac", fnv(&prof.ac_per_kwp)), ("poa", fnv(&prof.poa)), ("tcell", fnv(&prof.tcell)), ("ghi", fnv(&prof.ghi_local)),
+                      ("monthly", fnv(&months)), ("shade", shade), ("json", fnv_text(&pv_json(&prof).dump()))];
+        for (key, got) in &hashes {
             if got != c.at(key).str() { bad.push(format!("{key} differs")); }
         }
         if prof.specific_yield.to_bits() != c.get("specific_yield", f64::NAN).to_bits() {
             bad.push(format!("yield {:.17} vs {:.17}", prof.specific_yield, c.get("specific_yield", f64::NAN)));
         }
+        if !bad.is_empty() && bless::on() {
+            // every compared key of the case, as tests/gen_pv_fixtures.cpp writes them
+            let losses: Vec<Value> = prof.losses.iter().map(|l| vec![Value::from(l.name.as_str()), Value::from(l.value)].into()).collect();
+            upd.push((format!("cases/{i}/losses"), losses.into()));
+            for (key, got) in hashes { upd.push((format!("cases/{i}/{key}"), got.into())); }
+            upd.push((format!("cases/{i}/specific_yield"), prof.specific_yield.into()));
+            continue;
+        }
         if !bad.is_empty() { failed.push(format!("{name}: {}", bad.join("; "))); }
     }
+    if bless::on() { bless::write("tests/fixtures/pv.json", upd); }
     assert!(failed.is_empty(), "{} case(s) differ from the C++ engine:\n{}", failed.len(), failed.join("\n"));
 }
 

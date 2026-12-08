@@ -33,6 +33,11 @@ check(base.length === 260, `a free area holds ${base.length} tables, not 260`);
 check(base.every((t) => t.length === 4 && t.every((p) => G.inPoly(p, site))), 'every table corner lies inside the area');
 check(base.every((t) => t.every((p) => G.distToEdges(p, site) >= 10 - 1e-6)), 'every table keeps the 10 m setback');
 near(gaps(rowsOf(base))[0], 10.6, 0.05, 'row pitch');
+// a corner of the area pointing into the rows (a notch from its south edge) keeps the setback from the tables' long edges too
+const notched = [[-200, -150], [-10, -150], [0, -95], [10, -150], [200, -150], [200, 150], [-200, 150]];
+const spike = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => G.fillArea(lay(), notched, [], [], grid, k / 8)).reduce((a, t) => (t.length > a.length ? t : a), []);
+const tip = Math.min(...spike.map((t) => G.distToEdges([0, -95], t)));
+check(spike.length > 200 && tip >= 10 - 1e-6, `the corner of a notch ${tip.toFixed(2)} m from the nearest table`);
 
 // an exclusion zone and the clearance around it
 const zone = square(0, 0, 60, 60);
@@ -72,6 +77,12 @@ check(fill([], [], lay({ aisle_every: 1, aisle_width: 5 })).length < base.length
 const shifted = fill([], [], lay(), 7, 3);
 check(shifted.length === 234, `shifted grid ${shifted.length} tables, not 234`);
 near(Math.min(...base.map((t) => t[0][1])) - Math.min(...shifted.map((t) => t[0][1])), 3, 0.05, 'the first row moves by the 3 m shift');
+
+// metres per degree on the WGS84 ellipsoid, the values engine/tests/model.rs checks: equatorial at 0, 68.68 and 111.27 km at 52 deg
+const [kx0, ky0] = G.metresPerDegree(0), [kx52, ky52] = G.metresPerDegree(52);
+check(Math.abs(kx0 - 111319.458) < 1e-6 && Math.abs(ky0 - 110574.2727) < 1e-6 && Math.abs(kx52 - 68677.99) < 0.01 && Math.abs(ky52 - 111267.31) < 0.01,
+      `metres per degree ${kx0}, ${ky0} at 0 and ${kx52}, ${ky52} at 52 deg`);
+near(G.projector(52, 0).fwd([52.001, 0.001])[1], 111.267, 0.001, 'a thousandth of a degree north at 52 deg');
 
 // the frame Align to click uses: the grid starts at the bounding box corner moved in by the setback
 const f = G.gridOf(site, grid, 10);

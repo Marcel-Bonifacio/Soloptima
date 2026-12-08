@@ -1,7 +1,7 @@
 //! The checks of src/model.cpp: `validate_project` refuses the same projects with the same messages as the C++ engine.
 use crate::json::Error;
 use crate::layout::{layout_used, validate_layout};
-use crate::model::{Project, HOURS};
+use crate::model::{Project, WindParams, HOURS};
 
 pub(crate) fn need(ok: bool, msg: &str) -> Result<(), Error> {
     if ok { Ok(()) } else { Err(Error(msg.to_string())) }
@@ -23,6 +23,12 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(p.load_kw.iter().all(|&x| nonneg(x)), "Load profile contains negative or invalid values.")?;
     let pv = &p.pv;
     need(pv.capacity_kwp >= 0.0 && pv.dc_ac_ratio > 0.3, "PV capacity must be non-negative and the DC/AC ratio above 0.3.")?;
+    need((0.0..=90.0).contains(&pv.tilt) && (pv.mount != "tracker" || (0.0..=90.0).contains(&pv.tracker_max_angle)),
+         "PV tilt must be 0 to 90 deg and the tracker's maximum rotation 0 to 90 deg.")?;
+    need(pv.module_eff > 0.0 && pv.module_eff < 1.0, "Module efficiency must be above 0 % and below 100 %.")?;
+    need((0.0..1.0).contains(&pv.soiling) && (0.0..=1.0).contains(&pv.albedo), "Soiling must be at least 0 % and below 100 %, and the ground albedo 0 to 1.")?;
+    need(pv.inverter_eff > 0.0 && pv.inverter_eff <= 1.0 && pv.availability > 0.0 && pv.availability <= 1.0 && (0.0..1.0).contains(&pv.ac_losses),
+         "Inverter efficiency and PV availability must be above 0 % and at most 100 %, and the AC losses at least 0 % and below 100 %.")?;
     need(outage_ok(pv.inverter_unit_kw, pv.inverter_outage_rate, pv.inverter_repair_h),
          "Inverter outages need an inverter block of 1 to 100 000 kW, 0 to 100 failures a year and a repair time of 0.25 to 8760 h.")?;
     need(pv.transposition == "hay_davies" || pv.transposition == "perez", "Transposition model must be hay_davies or perez.")?;
@@ -60,6 +66,8 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(pv.inverter_model == "constant"
              || (pv.inverter_model == "curve" && pv.inverter_eff > 0.5 && pv.inverter_eff < pv.inverter_eff_max && pv.inverter_eff_max <= 1.0),
          "Inverter curve needs a weighted efficiency above 50 % and below the peak efficiency, and a peak efficiency of at most 100 %.")?;
+    // a peak of 100 % leaves no loss to fit the curve to (the message above is the C++ engine's)
+    need(pv.inverter_model != "curve" || pv.inverter_eff_max < 1.0, "Inverter curve needs a peak efficiency below 100 %.")?;
     need(pv.degradation_model == "compound" || pv.degradation_model == "linear", "Degradation model must be compound or linear.")?;
     need((0.0..1.0).contains(&pv.degradation), "Annual PV degradation must be at least 0 % and below 100 %.")?;
     need((0.0..=0.1).contains(&pv.mppt_loss), "The MPP tracking loss must be 0 to 10 %.")?;
@@ -150,6 +158,7 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(w.units >= 0, "Number of wind turbines must be non-negative.")?;
     need(w.v_in < w.v_rated && w.v_rated < w.v_out, "Wind turbine speeds must satisfy cut-in < rated < cut-out.")?;
     need(w.speed_scale > 0.0 && w.speed_scale <= 2.0, "The wind speed scale must be above 0 and at most 2.")?;
+    if w.units > 0 { validate_wind(w)?; }
     need(b.self_discharge >= 0.0 && b.self_discharge < 0.1, "Battery self-discharge must be 0-10 % per hour.")?;
     need(outage_ok(b.pcs_unit_kw, b.pcs_outage_rate, b.pcs_repair_h),
          "PCS outages need a PCS unit of 1 to 100 000 kW, 0 to 100 failures a year and a repair time of 0.25 to 8760 h.")?;
@@ -169,6 +178,16 @@ pub fn validate_project(p: &Project) -> Result<(), Error> {
     need(a.bess_kw_per_mwh >= 0.0 && a.bess_temp_coeff >= 0.0 && a.plant_kw >= 0.0 && a.trafo_noload_kw >= 0.0 && a.bess_trafo_noload_kw >= 0.0
              && a.pcs_kw_per_mw >= 0.0 && a.ref_c.is_finite(),
          "Auxiliary loads and the temperature coefficient must be non-negative.")
+}
+
+/// The turbines' rating, losses and heights: checked when turbines are built, or searched by the optimiser (its inputs). A
+/// project without them may hold any values there, which nothing reads.
+pub fn validate_wind(w: &WindParams) -> Result<(), Error> {
+    need(w.rated_kw > 0.0 && w.rated_kw <= 1e5, "Wind turbine rating must be above 0 kW and at most 100 000 kW.")?;
+    need((0.0..1.0).contains(&w.losses) && (0.0..=1.0).contains(&w.availability),
+         "Wind turbine losses must be at least 0 % and below 100 %, and their availability 0-100 %.")?;
+    need(w.hub_height > 0.0 && w.hub_height <= 300.0 && w.ref_height > 0.0 && w.ref_height <= 300.0,
+         "Wind hub and measurement heights must be above 0 m and at most 300 m.")
 }
 
 /// Run hours between genset overhauls or to replacement: 0 (none) or 100 h to 1 000 000 h

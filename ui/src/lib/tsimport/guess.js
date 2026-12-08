@@ -43,10 +43,10 @@ export function someLines(text, n, back) {
   return out;
 }
 
-// a cell as a number (decimal comma in semicolon files), or NaN
+// a cell as a number (decimal comma in semicolon and tab files), or NaN
 const numOf = (S, c) => {
   if (c === '' || c == null) return NaN;
-  const v = Number(S.delim === ';' ? c.replace(',', '.') : c);
+  const v = Number(S.delim !== ',' ? c.replace(',', '.') : c);
   return isFinite(v) ? v : NaN;
 };
 const isTime = (c) => DATE_RE.test(c || '');

@@ -16,6 +16,7 @@
     ['Min / max bus voltage', `${Math.min(...LF.vmin).toFixed(3)} / ${Math.max(...LF.vmax).toFixed(3)} pu`, ''],
     ['Mean voltage deviation', LF.vdMean.toFixed(4), 'Σ|V−1| per hour'],
     ['Voltage limit violations', fmtNum(LF.viol), 'bus-hours outside MV ±5 % / LV ±10 %'],
+    ...(LF.unconverged ? [['Hours not converged', fmtNum(LF.unconverged), 'the sweep did not settle in 30 iterations: voltages and losses of these hours are not reliable']] : []),
     ...(LF.reactive ? [['Reactive energy from the plant', fmtNum(LF.reactive.kvarh / 1000, 0) + ' Mvarh',
       LF.reactive.shortH ? `power factor ${LF.reactive.pf} not held in ${fmtNum(LF.reactive.shortH)} h` : `power factor ${LF.reactive.pf} held every hour`]] : []),
   ] : []);

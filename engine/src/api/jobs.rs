@@ -1,5 +1,5 @@
 //! Long runs (optimisation, multi-year weather) work in a thread of their own; the interface polls `job` for progress and may
-//! cancel. At most 8 jobs are kept: a ninth cancels and drops the oldest.
+//! cancel. At most 8 jobs are kept: a ninth drops the oldest finished one, or cancels and drops the oldest when all still run.
 use crate::json::{Error, Value};
 use crate::optimizer::Progress;
 use std::cell::RefCell;
@@ -59,8 +59,10 @@ impl Jobs {
             g.0 += 1;
             let id = g.0;
             g.1.insert(id, job.clone());
+            // the oldest finished job goes first; a running one (a long optimisation) only when all eight still run
             while g.1.len() > 8 {
-                let (_, old) = g.1.pop_first().unwrap();
+                let done = g.1.iter().find(|(_, j)| j.end.lock().unwrap().is_some()).map(|(&k, _)| k);
+                let old = match done { Some(k) => g.1.remove(&k).unwrap(), None => g.1.pop_first().unwrap().1 };
                 old.prog.cancel.store(true, Relaxed);
             }
             id
@@ -123,5 +125,26 @@ mod panic_tests {
             .unwrap();
         let msg = p.unwrap_err();
         assert!(msg.starts_with("boom (at ") && msg.contains("jobs.rs:"), "{msg}");
+    }
+
+    #[test]
+    fn a_ninth_job_drops_the_oldest_finished_one_not_a_running_one() {
+        let jobs = Jobs::default();
+        let done = |id: &str| jobs.status(id).is_ok_and(|s| s.starts_with("{\"done\":true"));
+        // job 1 runs until it is cancelled, jobs 2 to 8 finish at once
+        jobs.start(|prog| { while !prog.cancel.load(Relaxed) { std::thread::sleep(Duration::from_millis(2)); } Err(Error("Cancelled.".into())) });
+        for _ in 2..=8 { jobs.start(|_| Ok(Value::Null)); }
+        let t0 = Instant::now();
+        while !(2..=8).all(|i| done(&i.to_string())) { assert!(t0.elapsed() < Duration::from_secs(10)); std::thread::sleep(Duration::from_millis(2)); }
+        jobs.start(|_| Ok(Value::Null));
+        assert!(jobs.status("2").is_err() && !done("1") && jobs.status("1").is_ok() && jobs.status("9").is_ok());
+        // when every kept job still runs, the oldest is cancelled and dropped as before
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for _ in 10..=17 {
+            let h = held.clone();
+            jobs.start(move |prog| { while h.load(Relaxed) && !prog.cancel.load(Relaxed) { std::thread::sleep(Duration::from_millis(2)); } Ok(Value::Null) });
+        }
+        assert!(jobs.status("1").is_err() && (10..=17).all(|i| jobs.status(&i.to_string()).is_ok()));
+        held.store(false, Relaxed);
     }
 }

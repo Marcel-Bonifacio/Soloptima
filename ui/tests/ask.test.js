@@ -12,7 +12,7 @@ const files = (dir) => readdirSync(dir).flatMap((n) => {
   const p = join(dir, n);
   return statSync(p).isDirectory() ? files(p) : /\.(js|svelte)$/.test(n) ? [p] : [];
 });
-const SRC = files(join(ROOT, 'ui', 'src')).map((p) => [p.slice(ROOT.length + 1), readFileSync(p, 'utf8')]);
+const SRC = files(join(ROOT, 'ui', 'src')).map((p) => [p.slice(ROOT.length + 1).replace(/\\/g, '/'), readFileSync(p, 'utf8')]);   // '/' on Windows too
 
 test('ask: no dialog means no, so nothing is deleted unseen', async () => {
   setAsker(null);
@@ -41,6 +41,14 @@ test('content policy: scripts from the app only; eval is allowed for the console
   assert.deepEqual(dirs['script-src'], ["'self'", "'unsafe-eval'"]);
   assert.deepEqual(dirs['object-src'], ["'none'"]);
   assert.deepEqual(dirs['frame-src'], ['https://www.google.com']);
+  // eval is allowed, so the page reaches only the map, imagery and place-name services it uses, not any https host
+  assert.deepEqual(dirs['img-src'], ["'self'", 'data:', 'blob:', 'https://server.arcgisonline.com', 'https://*.tile.openstreetmap.org', 'https://*.tile.opentopomap.org', 'https://tile.googleapis.com']);
+  assert.deepEqual(dirs['connect-src'], ["'self'", 'ipc:', 'http://ipc.localhost', 'https://server.arcgisonline.com', 'https://tile.googleapis.com', 'https://nominatim.openstreetmap.org', 'https://overpass-api.de']);
+  // and every address the page fetches or draws tiles from is one of them
+  const allowed = [...dirs['img-src'], ...dirs['connect-src']].filter((h) => h.startsWith('https://')).map((h) => new RegExp('^' + h.replace(/\./g, '\\.').replace('*', '[\\w{}-]+') + '/'));
+  const used = SRC.flatMap(([, s]) => s.match(/(?<=(?:fetch\(|tile\(|tileLayer\(|ESRI = )[`'])https:\/\/[^`'$]+/g) || []);
+  assert.ok(used.length >= 6, used.join(' '));
+  for (const u of used) assert.ok(allowed.some((r) => r.test(u)), u);
   // the console compiles the user's script only inside run(), which only the Run button and Ctrl+Enter call
   const con = SRC.find(([p]) => p.endsWith('lib/console/console.svelte.js'))[1];
   assert.match(con, /export async function run\(\)[\s\S]*new AsyncFn\(/);

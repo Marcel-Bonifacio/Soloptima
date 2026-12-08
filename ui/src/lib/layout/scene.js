@@ -50,7 +50,8 @@ export function sceneOf(P, B = null, { skip = -1, only = -1, pr: pr0 = null } = 
   const away = items.map((g) => !!(test && test.far(g)));
   const ll = items.flatMap((g, k) => (away[k] ? [] : g.center ? [g.center] : g.latlngs || [])).concat(tables.flat().filter((p) => !far(p)));
   if (!ll.length) return null;
-  const pr = pr0 || localProjector(ll), faces = [], struts = [], pv = P.pv, siteIdx = [], drawn = (k) => !away[k] && k !== skip && (only < 0 || k === only);
+  // k -1: tables of no PV area (a layout result without table_area), drawn unless one item is drawn alone
+  const pr = pr0 || localProjector(ll), faces = [], struts = [], pv = P.pv, siteIdx = [], drawn = (k) => !away[k] && (skip < 0 || k !== skip) && (only < 0 || k === only);
   items.forEach((g, k) => { if (g.type === 'site') siteIdx.push(k); });
   const sites = siteIdx.map((k) => items[k]), detail = items.filter((g) => g.type === 'obstacle').length <= 400 && tables.length <= 6000;
   const face = (pts, kind, it, more) => faces.push({ pts, kind, it, ...more });
@@ -128,7 +129,10 @@ export function sceneOf(P, B = null, { skip = -1, only = -1, pr: pr0 = null } = 
     if (!on) return;
     const g = s ? ground[a] : null, o = s ? orient[a] : flat;
     const hh = s && s.h0 != null ? +s.h0 : h0, gz = (p) => (g ? g.base + g.z(p) : 0);
-    const z0 = gz(mid) + hh, rise = tracker ? 0 : (slant / 2) * Math.sin((o.tilt || 0) * R);
+    // a canopy (a carport, a roof face) is one plane at its tilt through the area's centre, as the carport beams below: each row
+    // lower by its way along the facing azimuth from the centre, whatever the ground slope (on a roof capped at 45°)
+    const w = o.canopy ? ((m) => (mid[0] - m[0]) * Math.sin(o.azimuth * R) + (mid[1] - m[1]) * Math.cos(o.azimuth * R))(centroid(g.m)) : 0;
+    const z0 = (o.canopy ? g.base - w * Math.tan((o.tilt || 0) * R) : gz(mid)) + hh, rise = tracker ? 0 : (slant / 2) * Math.sin((o.tilt || 0) * R);
     faces.push({ pts: [[...c[0], z0 + rise], [...c[1], z0 + rise], [...c[2], z0 - rise], [...c[3], z0 - rise]], kind: 'table', it: s ? siteIdx[a] : -1,
                  uv: [[0, nUp], [nOf(i), nUp], [nOf(i), 0], [0, 0]], i });
     if (s && (s.rooftop || s.carport)) return;
@@ -276,6 +280,15 @@ export function triangulate(pts) {
   for (let k = 1; k + 1 < idx.length; k++) out.push([idx[0], idx[k], idx[k + 1]]);
   return out;
 }
+// A quad in space turns the same way at every corner (no corner points in): a fan from its first corner covers it
+function convex4(p) {
+  let n0 = null;
+  for (let i = 0; i < 4; i++) {
+    const n = cross(sub(p[(i + 1) % 4], p[i]), sub(p[(i + 2) % 4], p[(i + 1) % 4]));
+    if (!n0) { if (dot(n, n) > 0) n0 = n; } else if (dot(n, n0) < 0) return false;
+  }
+  return true;
+}
 
 // The scene as the GPU renderer takes it (src-tauri/src/view3d.rs): a u32 count of triangle corners and the f32 radius of a
 // sphere holding it all (for the sun's shadow map), then corners of 24 bytes: x, y, z, u, v as f32 (u, v: module coordinates
@@ -283,16 +296,23 @@ export function triangulate(pts) {
 // then the struts of the tables and carports). A ground square lies under it all. `map`: the satellite image lies on the
 // ground (view3d_ground), so PV areas on the ground are their outlines, 5 cm up.
 export const MESH_FLAG = { solid: 255, panel: 200, glass: 150, leaf: 100, line: 0 };
+// The lowest point of a scene's faces, 0 at most: the downhill side of a sloped PV area lies below the level ground, so the
+// plain ground and the satellite image go under it
+export function floorOf(scene) {
+  let z0 = 0;
+  for (const f of scene.faces) for (const p of f.pts) z0 = Math.min(z0, p[2]);
+  return z0;
+}
 export function meshOf(scene, colourOf = null, cables = true, struts = true, ground = true, map = false) {
-  const s = scene.size * 1.3;
-  let z0 = 0, top = 0;
-  for (const f of scene.faces) for (const p of f.pts) { z0 = Math.min(z0, p[2]); top = Math.max(top, p[2]); }
-  z0 -= 0.05;
+  const s = scene.size * 1.3, z0 = floorOf(scene) - 0.05;
+  let top = 0;
+  for (const f of scene.faces) for (const p of f.pts) top = Math.max(top, p[2]);
   const cache = new Map(), rgb = (hex) => { let c = cache.get(hex); if (!c) cache.set(hex, (c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)))); return c; };
   const tri = [], line = [];
   const poly = (pts, col, flag, uv) => {
     let t;
-    if (pts.length <= 4) t = pts.slice(2).map((_, k) => [0, k + 1, k + 2]);   // tables, walls and boxes are convex
+    // tables (with uv), walls and boxes are convex: a fan; a PV area or flat roof of four corners drawn by hand may not be
+    if (pts.length === 3 || (pts.length === 4 && (uv || convex4(pts)))) t = pts.slice(2).map((_, k) => [0, k + 1, k + 2]);
     else {   // in the plane the polygon lies in most: a gable wall is upright
       const n = [0, 0, 0];
       pts.forEach((p, i) => { const q = pts[(i + 1) % pts.length]; n[0] += (p[1] - q[1]) * (p[2] + q[2]); n[1] += (p[2] - q[2]) * (p[0] + q[0]); n[2] += (p[0] - q[0]) * (p[1] + q[1]); });
@@ -332,10 +352,12 @@ export function pickFace(scene, cam, x, y) {
   }
   return best;
 }
-// Depth of a projected polygon at a canvas point: from the plane through its first three corners (their mean when degenerate)
+// Depth of a projected polygon at a canvas point: from the plane through its first three corners (their mean when degenerate).
+// The depth (cameraOf's, along the view) is not linear on the canvas under perspective, its reciprocal is.
 function depthAt(q, x, y) {
-  const [a, b, c] = q, det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
-  if (Math.abs(det) < 1e-9) return q.reduce((s, p) => s + p[2], 0) / q.length;
+  const [a, b, c] = q, det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]), mean = () => q.reduce((s, p) => s + p[2], 0) / q.length;
+  if (Math.abs(det) < 1e-9 || !(a[2] > 0 && b[2] > 0 && c[2] > 0)) return mean();
   const u = ((x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (y - a[1])) / det, v = ((b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1])) / det;
-  return a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]);
+  const r = 1 / a[2] + u * (1 / b[2] - 1 / a[2]) + v * (1 / c[2] - 1 / a[2]);
+  return r > 0 ? 1 / r : mean();
 }

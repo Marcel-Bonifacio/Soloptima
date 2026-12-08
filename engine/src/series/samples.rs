@@ -43,6 +43,7 @@ fn convert(o: &Opt, s: &mut Sample) {
 }
 
 /// Values of a row: load columns summed (None when one is not a number); weather columns or NaN (None when none is a number).
+/// A weather value at or below -990 (-999, -9999) is the missing-data code of NASA POWER and many loggers: a gap, not a value.
 fn row_values(c: &[String], o: &Opt, comma: bool) -> Option<[f64; NW]> {
     let mut v = [NONE; NW];
     if o.load {
@@ -53,7 +54,7 @@ fn row_values(c: &[String], o: &Opt, comma: bool) -> Option<[f64; NW]> {
     }
     let mut any = false;
     for k in 0..NW {
-        if let Some(x) = cell_num(c, o.wcol[k], comma) { v[k] = x; any = true; }
+        if let Some(x) = cell_num(c, o.wcol[k], comma) { if x > -990.0 { v[k] = x; } any = true; }
     }
     any.then_some(v)
 }
@@ -63,7 +64,7 @@ fn col_list(o: &Opt) -> String { o.cols.iter().map(|c| (c + 1).to_string()).coll
 /// One row per interval in file order from 1 January 00:00. A first row without a load or GHI value is a header; later load rows
 /// without a number are an error naming the line, for weather a gap. The year is wrapped so a shift keeps every hour.
 pub fn positional(text: &str, delim: u8, o: &Opt, shift: i64, rep: &mut Value) -> R<Vec<Sample>> {
-    let comma = delim == b';';
+    let comma = delim != b',';   // decimal commas with ';' or tab as delimiter
     let mut vals: Vec<[f64; NW]> = Vec::new();
     let mut first = true;
     let mut lines = 0;
@@ -73,7 +74,7 @@ pub fn positional(text: &str, delim: u8, o: &Opt, shift: i64, rep: &mut Value) -
         let v = r.unwrap_or([NONE; NW]);
         if first {
             first = false;
-            if if o.load { r.is_none() } else { v[0].is_nan() } { return true; }
+            if if o.load { r.is_none() } else { cell_num(c, o.wcol[0], comma).is_none() } { return true; }
         }
         lines += 1;
         if o.load && r.is_none() {
@@ -118,7 +119,7 @@ struct Row {
 /// Rows with a time column: headers skipped, stamps to UTC and the output base, sorted, duplicates averaged, interval found, then each
 /// sample's span from its label and neighbours.
 pub fn timestamped(text: &str, delim: u8, o: &Opt, shift: i64, rep: &mut Value) -> R<Vec<Sample>> {
-    let comma = delim == b';';
+    let comma = delim != b',';   // decimal commas with ';' or tab as delimiter
     let (mut header, mut started, mut any_short, mut first_big, mut second_big, mut excel) = (0, false, false, false, false, false);
     for_rows(text, delim, |_, c| {
         let Some(r) = row_time(c, o, comma) else { if !started { header += 1; } return true; };

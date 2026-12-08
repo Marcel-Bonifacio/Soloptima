@@ -1,12 +1,12 @@
 //! Dispatch over the project years, hour by hour or in 30 or 15 minute steps, and the battery ageing (simulate in src/sim.cpp).
 use super::ageing::CycleCount;
 use super::deferrable::Flex;
-use super::fleet::share_up;
+use super::fleet::{share_up, UnitRun};
 use super::planner::{fr_fits, fr_headroom};
 use super::{aux_kw, clamp, econ, grid_year, mn, mx, Extras, GensetCost, plan_input, Fleet, Forecast, FuelTable, GridHour, GroupYear, Hourly, Planner, SimInput, SimResult, Sizing, YearResult};
 use crate::forecast::Forecaster;
 use crate::pv::{local_shift, put_local};
-use crate::{pv_degradation_factor, DieselParams, Error, Project, HOURS};
+use crate::{pv_degradation_factor, pv_year, DieselParams, Error, Project, HOURS};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
@@ -32,8 +32,10 @@ fn forecast_stats(p: &Project, fc: &dyn Forecast, pv: &[f64], kwp: f64, r: &mut 
     if s_l > 0.0 { f.load_nmae_h1 = e_l1 / s_l; f.load_nmae_da = e_ld / s_l; f.load_bias_da = b_ld / s_l; }
 }
 
-/// An hourly series at `k` steps per hour: held, or interpolated between the hour centres and scaled so each hour keeps its mean
-fn fill_steps(v: &[f64], k: usize, interp: bool) -> Cow<'_, [f64]> {
+/// An hourly series at `k` steps per hour: held, or interpolated between the hour centres and scaled so each hour keeps its mean.
+/// Interpolated steps stay at or below `cap` (the inverters' or turbines' rating): what the scaling puts above it goes to the
+/// hour's other steps in proportion to their room, so the hour keeps its energy.
+fn fill_steps(v: &[f64], k: usize, interp: bool, cap: f64) -> Cow<'_, [f64]> {
     if k == 1 || v.is_empty() { return Cow::Borrowed(v); }
     let n = v.len();
     let mut out = Vec::with_capacity(n * k);
@@ -47,6 +49,13 @@ fn fill_steps(v: &[f64], k: usize, interp: bool) -> Cow<'_, [f64]> {
         }
         let mean = out[start..].iter().sum::<f64>() / k as f64;
         if interp && mean > 0.0 { for x in &mut out[start..] { *x *= v[h] / mean; } } else if interp { for x in &mut out[start..] { *x = v[h]; } }
+        let steps = &mut out[start..];
+        let over: f64 = if interp { steps.iter().map(|&x| mx(0.0, x - cap)).sum() } else { 0.0 };
+        if over > 0.0 {
+            // one pass suffices: each step gains at most its own room, since the room in all exceeds the excess
+            let room: f64 = steps.iter().map(|&x| mx(0.0, cap - x)).sum();
+            for x in steps.iter_mut() { *x = if *x >= cap || room <= over { cap } else { *x + over * (cap - *x) / room }; }
+        }
     }
     Cow::Owned(out)
 }
@@ -153,13 +162,16 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
     let (n_steps, dt, step_min) = (HOURS * k, 1.0 / k as f64, 60.0 / k as f64);
     let interp = p.sim.subhourly == "interpolate";
     r.step_min = 60 / k as i32;
-    let pv_st = fill_steps(inp.pv_per_kwp, k, interp);
+    let pv_cap = (1.0 / p.pv.dc_ac_ratio) * (1.0 - p.pv.ac_losses) * p.pv.availability;
+    // interpolated steps stay within the inverters' and turbines' output (or the series' own highest hour, if above it)
+    let top = |v: &[f64], c: f64| v.iter().fold(c, |a, &x| mx(a, x));
+    let pv_st = fill_steps(inp.pv_per_kwp, k, interp, top(inp.pv_per_kwp, pv_cap));
     // Inverter clipping is in the PV profile of year 1. The inverter's AC rating does not degrade with the modules, so as the DC
     // power falls part of the clipped energy comes back: per kWp, min(f x, max(0, c - f p)) for output p, clipped energy x,
     // degradation factor f and AC limit c. Exact for hourly steps of whole-hour offsets; year 1 (f = 1) is unchanged.
-    let clip_st = if inp.pv_clip_per_kwp.len() == HOURS { fill_steps(inp.pv_clip_per_kwp, k, interp) } else { Cow::Borrowed(&[][..]) };
-    let pv_cap = (1.0 / p.pv.dc_ac_ratio) * (1.0 - p.pv.ac_losses) * p.pv.availability;
-    let wind_st = if has_wind { fill_steps(wind_pt, k, interp) } else { Cow::Borrowed(&[][..]) };
+    let clip_st = if inp.pv_clip_per_kwp.len() == HOURS { fill_steps(inp.pv_clip_per_kwp, k, interp, f64::INFINITY) } else { Cow::Borrowed(&[][..]) };
+    let wind_cap = p.wind.rated_kw * (1.0 - p.wind.losses) * p.wind.availability;
+    let wind_st = if has_wind { fill_steps(wind_pt, k, interp, top(wind_pt, wind_cap)) } else { Cow::Borrowed(&[][..]) };
     let sd = if k == 1 { bp.self_discharge } else { 1.0 - (1.0 - bp.self_discharge).powf(dt) };   // self-discharge per step
     // Random outages of the PV inverter blocks and the battery's PCS units, each only when set: how many there are
     let n_inv = if x.inverter_outages { (s.pv_kwp / p.pv.dc_ac_ratio / p.pv.inverter_unit_kw).ceil().max(1.0) as i32 } else { 0 };
@@ -181,16 +193,18 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
     let mut prev_gen = 0.0f64;
     let mut units_hour0 = 0i32;   // units online at the start of the hour
     let mut soh = if has_bess { bp.soh_init } else { 1.0 };
-    let mut e = if has_bess { s.bess_kwh * bp.soc_init } else { 0.0 };
+    let mut e = if has_bess { s.bess_kwh * soh * bp.soc_init } else { 0.0 };   // SOC is a share of the aged capacity
     let mut prev_units = 0i32;
+    // with forced outages, which units run (they run on across the years) and the starts of each group in a step
+    let (mut by_unit, mut starts_g) = (x.unit_outages.then(|| UnitRun::new(&fleet)), vec![0.0; ng]);
     let mut cc_hold = false;   // cycle charging: gensets are charging the battery toward the setpoint, so it holds its energy
 
     // Auxiliary load by local hour (ambient shifted to local time as in the PV model). It does not grow with the load.
     let mut aux = vec![0.0; HOURS];
     let sh = local_shift(p)?;
     for i in 0..HOURS { put_local(&mut aux, i, aux_kw(p, s, if p.wx.tamb.len() == HOURS { p.wx.tamb[i] } else { 25.0 }), sh); }
-    let aux_st = fill_steps(&aux, k, interp);
-    let load_st = if p.load_sub.len() == n_steps { Cow::Borrowed(&p.load_sub[..]) } else { fill_steps(&p.load_kw, k, interp) };
+    let aux_st = fill_steps(&aux, k, interp, f64::INFINITY);
+    let load_st = if p.load_sub.len() == n_steps { Cow::Borrowed(&p.load_sub[..]) } else { fill_steps(&p.load_kw, k, interp, f64::INFINITY) };
 
     // Forecaster shared by the caller (optimiser candidates), or built from p.ems.
     let own_fc = if inp.forecast.is_none() && (pred || keep_hourly) {
@@ -241,7 +255,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         if let Some(f) = &flex { y.dl_demand = f.d.kwh_day * (HOURS / 24) as f64; }
         if mixed { y.groups = fleet.groups.iter().map(|g| GroupYear { index: g.index, ..Default::default() }).collect(); }
         let load_scale = (1.0 + p.sim.load_growth).powf(f64::from(yr - 1));
-        let pv_f = pv_degradation_factor(&p.pv, yr);
+        let pv_f = pv_degradation_factor(&p.pv, pv_year(p.econ.pv_life, yr));   // new modules after each replacement (econ.rs)
         let pv_scale = s.pv_kwp * pv_f;
         let unclip = pv_f < 1.0 && !clip_st.is_empty();
         let enom = if has_bess { s.bess_kwh * soh } else { 0.0 };
@@ -255,6 +269,8 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         // whether the grid goes before the gensets.
         gy = has_grid.then(|| grid_year(&p.grid, yr, p.econ.carbon_price_t, GensetCost::of_year(&p.econ, &fleet.groups[0], yr), gy.as_ref()));
         if let Some(g) = &gy { y.grid_up_h = g.up.iter().filter(|u| **u).count() as f64; y.grid_outages = g.outages(); }
+        // the plan weighs genset energy at the same prices of the year as the grid's merit order
+        if pred { pin.set_year(p, &fuel, yr); }
         pin.e_min = emin; pin.e_max = emax; pin.pb = pb;
         // The frequency reserve is held only by a battery with the power and the energy band for it (this year's capacity).
         let fr_year = fr_on && fr_fits(pb, emin, emax, fr_kw, fr_lo, fr_hi);
@@ -271,7 +287,8 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         let mut aux_unmet = 0.0;         // auxiliary energy left unserved once the whole site load is unmet
         // Forced outages of the year: the units of each group available in each step, and the fleet they leave
         let outs = x.unit_outages.then(|| fleet.outages(dg.outage_rate, dg.repair_h, dg.outage_seed, yr, k));
-        if let Some((_, c, h)) = &outs { y.unit_outages = *c; y.unit_outage_h = *h; }
+        if let Some((_, c, h, _)) = &outs { y.unit_outages = *c; y.unit_outage_h = *h; }
+        if let Some(b) = by_unit.as_mut() { b.new_year(); }
         // the share of the inverter blocks and of the PCS units in service in each step of the year
         let inv_up = (n_inv > 0).then(|| share_up(n_inv, p.pv.inverter_outage_rate, p.pv.inverter_repair_h, dg.outage_seed, yr, INVERTERS, k));
         if let Some((_, c, h)) = &inv_up { y.inverter_outages = *c; y.inverter_outage_h = *h; }
@@ -285,7 +302,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
         for ts in 0..n_steps {
             let (t, sub) = (ts / k, ts % k);   // the hour and the step within it
             let ti = t as i32;
-            if let Some((av, _, _)) = &outs {
+            if let Some((av, _, _, _)) = &outs {
                 let row = &av[ts * ng..(ts + 1) * ng];
                 if row != &avail_now[..] { avail_now = row.to_vec(); fl_now = Some(fleet.with_available(row)); }
             }
@@ -342,6 +359,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                 }
             }
             let (mut dis_limit, mut want_gch, mut soc_tgt, mut b_plan) = (dis_cap, 0.0, 0.0, 0.0);
+            let mut pv_plan = 0.0;   // the PV and wind surplus the predictive plan's charging counts on
             let (mut u_floor, mut u_tgt) = (0i32, 0i32);
             if pred {
                 let fc = fcp.expect("forecaster");
@@ -354,7 +372,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                     }
                     if let Some(g) = &gy {
                         pin.grid.clear();
-                        pin.grid.extend((0..horizon).map(|j| g.hour_at(t + j, j > 0, fl.loading(lfc[j] - pfc[j]))));
+                        pin.grid.extend((0..horizon).map(|j| g.hour_at(t + j, j > 0, fl.cost_point(lfc[j] - pfc[j]))));
                     }
                     if x.tiers {
                         // the non-critical load of each hour, shed in the hours the plan knows the grid is down (critical only)
@@ -370,7 +388,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                         // the deferrable load goes into the hours of its windows where it costs least, then counts as load
                         planner.schedule_deferrable(&pin, &lfc, &pfc, &f.windows(t, horizon), f.d.kw, &mut dl_plan);
                         for j in 0..horizon { lfc[j] += dl_plan[j]; }
-                        if let Some(g) = &gy { for j in 0..horizon { pin.grid[j] = g.hour_at(t + j, j > 0, fl.loading(lfc[j] - pfc[j])); } }
+                        if let Some(g) = &gy { for j in 0..horizon { pin.grid[j] = g.hour_at(t + j, j > 0, fl.cost_point(lfc[j] - pfc[j])); } }
                     }
                     pin.pb = pb;   // the battery's power with the PCS units now in service; the EMS knows what is down when it plans
                     pin.u0 = prev_units;
@@ -386,7 +404,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                 b_plan = if e > e_tgt { (e - e_tgt) * eta / dt } else { -(e_tgt - e) / eta / dt };
                 let err = (l - ppv) - (lfc[j] - pfc[j]);
                 if yr == 1 { r.fc.net_error_kwh += err.abs() * dt; }
-                if b_plan >= 0.0 { dis_limit = mn(dis_cap, b_plan); } else { dis_limit = 0.0; want_gch = mx(0.0, mn(ch_cap, -b_plan) - mx(0.0, ppv - l)); }
+                if b_plan >= 0.0 { dis_limit = mn(dis_cap, b_plan); } else { dis_limit = 0.0; pv_plan = mx(0.0, ppv - l); want_gch = mx(0.0, mn(ch_cap, -b_plan) - pv_plan); }
                 u_tgt = u_plan[j];
                 if em.firm_commitment { u_floor = u_tgt; }
             } else if cc {
@@ -401,8 +419,9 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
             let pv_load0 = mn(ppv, l);
             let r0 = l - pv_load0;
             let reserve = dg.reserve_load * l + dg.reserve_pv * pv_load0;
-            // Merit order of the hour: grid price against genset energy at the loading the residual would give the units.
-            let gh = match &gy { Some(g) if gh.up => g.hour_at(t, false, fl.loading(r0 - mn(r0, dis_limit))), _ => gh };
+            // Merit order of the hour: grid price against genset energy at the loading the residual would give the units, and
+            // the whole output of units held at their minimum by a smaller residual.
+            let gh = match &gy { Some(g) if gh.up => g.hour_at(t, false, fl.cost_point(r0 - mn(r0, dis_limit))), _ => gh };
             // While the grid is up no unit has to stay online, its spare import counts as reserve, and when it is cheaper it
             // serves the load before the gensets.
             let min_on_t = if gh.up { 0 } else if x.unit_outages { fl.min_on } else { min_on };
@@ -526,8 +545,10 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
             // Cycle charging: share of the hour the battery spent discharging when it ran empty within it (1 otherwise).
             let t_dis = if cc && !cc_hold && dis > 0.0 && e - dis * dt / eta <= lo_e + 1e-6 * enom { dis / mn(pbr, deficit) } else { 1.0 };
             if u > 0 && ((want_gch > 0.0 && (dis <= 0.0 || (cc && cc_hold))) || t_dis < 1.0) {
+                // The charging asked less what PV, wind and the gensets' minimum already put in: cycle charging asks all of it,
+                // the plan only beyond the surplus it counted on, so PV the gensets' minimum displaced into the battery comes off
                 let room = if t_dis < 1.0 { mn((1.0 - t_dis) * c_idle, (esp - (e - dis * dt / eta)) / eta / dt) - pv_ch - g_ch }
-                           else { mn(ch_cap - pv_ch - g_ch, want_gch - (if cc { pv_ch } else { 0.0 }) - g_ch) };
+                           else { mn(ch_cap - pv_ch - g_ch, want_gch - mx(0.0, pv_ch - pv_plan) - g_ch) };
                 let head = ghi - (g_load + g_excess);
                 g_delib = mx(0.0, mn(room, head));
                 g_ch += g_delib;
@@ -675,7 +696,13 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
             y.gen_dump += dump * dt;
             y.fuel_l += fuel_l;
             y.unit_hours += uf * dt;
-            if u > prev_units { y.starts += f64::from(u - prev_units); }
+            // Starts: with forced outages by unit (a unit standing by that replaces one that tripped starts), else the rise in
+            // the units online
+            if let (Some(b), Some((_, _, _, down))) = (by_unit.as_mut(), &outs) {
+                starts_g.fill(0.0);
+                b.step(down, ts, if mixed { fl.online(u) } else { std::slice::from_ref(&u) }, &mut starts_g);
+                y.starts += starts_g.iter().sum::<f64>();
+            } else if u > prev_units { y.starts += f64::from(u - prev_units); }
             if mixed {
                 // each group's units share the output at one loading
                 let (on, was) = (fl.online(u), fl.online(prev_units));
@@ -685,7 +712,7 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
                     gy_.unit_hours += n * dt;
                     gy_.gen_kwh += n * gr.unit_kw * lf * dt;
                     if n > 0.0 { gy_.fuel_l += n * gr.unit_kw * gr.fuel.at(lf) * dt; }
-                    if on[g] > was[g] { gy_.starts += f64::from(on[g] - was[g]); }
+                    if by_unit.is_some() { gy_.starts += starts_g[g]; } else if on[g] > was[g] { gy_.starts += f64::from(on[g] - was[g]); }
                 }
             }
             prev_units = u;
@@ -747,4 +774,24 @@ pub fn simulate(p: &Project, inp: &SimInput, s: &Sizing, keep_hourly: bool) -> R
 
     econ::economics(p, dg, s, soh, &mut r);
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fill_steps;
+
+    // interpolated quarter hours stay within the inverters' limit and keep each hour's energy: hourly 0.50, 0.8333 (clipped),
+    // 0.8333 went up to 0.877 without the limit
+    #[test]
+    fn interpolation_stays_within_the_ac_limit() {
+        let (cap, v) = (0.8333, [0.5, 0.8333, 0.8333, 0.4]);
+        assert!(fill_steps(&v, 4, true, f64::INFINITY).iter().any(|&x| x > 1.04 * cap), "the limit matters here");
+        let s = fill_steps(&v, 4, true, cap);
+        for (h, &vh) in v.iter().enumerate() {
+            let q = &s[h * 4..(h + 1) * 4];
+            assert!(q.iter().all(|&x| x <= cap + 1e-12), "hour {h}: {q:?}");
+            assert!((q.iter().sum::<f64>() / 4.0 - vh).abs() < 1e-12, "hour {h} keeps its mean: {q:?}");
+        }
+        assert_eq!(fill_steps(&v, 4, false, 0.6)[4..8], [0.8333; 4], "held steps are the hour's");
+    }
 }

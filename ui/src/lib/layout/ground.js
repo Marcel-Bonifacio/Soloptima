@@ -3,8 +3,8 @@
 // snaps to a grid, so a small edit keeps the same image and nothing is fetched again. No DOM but in fetchGround and
 // drawGround, so ui/tests/layout.test.js runs the rest under Node.
 import { esriExport } from '../report/layout-geom.js';
+import { metresPerDegree } from './geometry.js';
 
-const KY = 110574, KX = 111320;
 export const GROUND_MAX_PX = 2048;   // MAX_GROUND in view3d.rs
 export const GROUND_CREDIT = 'Imagery © Esri, Maxar, Earthstar Geographics';
 const HALF = [100, 200, 400, 800, 1600, 3200];   // half sides of the square, m
@@ -19,8 +19,8 @@ export function groundBox(scene) {
   const need = scene.size * 1.3 * 1.1 + 20, half = HALF.find((x) => 0.75 * x >= need) || HALF[HALF.length - 1], step = half / 4;
   const [lat, lon] = scene.pr.inv([0, 0]);
   if (!(Math.abs(lat) < 80) || !Number.isFinite(lon)) return null;
-  const la = Math.round(lat * KY / step) * step / KY, kx = KX * Math.cos(la * Math.PI / 180), lo = Math.round(lon * kx / step) * step / kx;
-  const dla = half / KY, dlo = half / kx, lw = w180(lo);
+  const ky = metresPerDegree(lat)[1], la = Math.round(lat * ky / step) * step / ky, kx = metresPerDegree(la)[0], lo = Math.round(lon * kx / step) * step / kx;
+  const dla = half / ky, dlo = half / kx, lw = w180(lo);
   if (lw - dlo < -180 || lw + dlo > 180) return null;
   const long = Math.min(GROUND_MAX_PX, Math.max(256, Math.round(2 * half / 0.3))), r = dla / dlo;
   const w = r <= 1 ? long : Math.max(64, Math.round(long / r)), h = r <= 1 ? Math.max(64, Math.round(long * r)) : long;
@@ -31,7 +31,8 @@ export function groundBox(scene) {
 }
 
 // The image's corners in the scene's metres at height z: south-west, south-east, north-east, north-west (the image's bottom
-// left, bottom right, top right, top left). Just under the plain ground's top, so the areas and faces at 0 draw over it.
+// left, bottom right, top right, top left). Just under the plain ground's top by default, so the areas and faces at 0 draw
+// over it; the GPU view lays it just under the lowest face (scene.js, floorOf), so the downhill side of a slope shows.
 export function groundCorners(box, pr, z = -0.02) {
   return [[box.la0, box.lo0], [box.la0, box.lo1], [box.la1, box.lo1], [box.la1, box.lo0]].map(([a, o]) => [...pr.fwd([a, o + box.wrap]), z]);
 }

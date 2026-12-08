@@ -4,7 +4,7 @@
 //! With a power factor asked at the point of connection (electrical.pf_poc below 1) the PV inverters, PCS and gensets also
 //! supply reactive power to hold it (hold_pf); without one the sweep is the JavaScript's.
 use super::design::kva_of;
-use super::util::{alpha, circuit, find_in, jmax, jmin, jn, jround, max_of, num, obj, selected_in, sum, truthy, C};
+use super::util::{alpha, circuit, find_in, fmt_num, jmax, jmin, jn, jround, max_of, num, obj, selected_in, sum, truthy, C};
 use crate::json::Value;
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -142,14 +142,17 @@ fn network(p: &Value, d: &Value) -> Net {
     if truthy(d.at("str")) && !tr_pv.is_null() && truthy(d.at("nTrPV")) {
         let per = jmax(1.0, jround(jn(d, "nTrPV") / n_feed));
         let z_feed = cab_z("mv_pv", vmv);
-        let z_lv = cab_z("lv_pv", jn(d.at("str").at("inv"), "vac")).scale(1.0 / jn(d, "invPerTr"));
+        // the inverter cables of a transformer in parallel: the inverters built on it, not how many it could take (invPerTr)
+        let inv_tr = jn(d.at("str"), "nInv") / jn(d, "nTrPV");
+        let z_lv = cab_z("lv_pv", jn(d.at("str").at("inv"), "vac")).scale(1.0 / inv_tr);
         let mut prev = 0;
         let mut k = 0.0;
         while k < per {
             let kk = k as usize + 1;
             let mv = add(&mut nodes, format!("PV feeder node {kk}"), prev, z_feed.scale(1.0 / per), "mv", None);
             let lv = add(&mut nodes, format!("PV transformer {kk} LV"), mv, tr_z(tr_pv, 1.0), "lv", None);
-            add(&mut nodes, format!("PV inverters {kk} (\u{d7}{})", jstr(d, "invPerTr")), lv, z_lv, "lv", Some(Inj::Pv(1.0 / (per * n_feed))));
+            add(&mut nodes, format!("PV inverters {kk} (\u{d7}{})", fmt_num(inv_tr, if inv_tr.fract() == 0.0 { 0 } else { 1 })), lv, z_lv, "lv",
+                Some(Inj::Pv(1.0 / (per * n_feed))));
             prev = mv;
             k += 1.0;
         }
@@ -196,16 +199,20 @@ struct Work {
     /// hold_pf's scratch: each node's reactive headroom and its power before the reactive share
     room: Vec<f64>,
     s0: Vec<C>,
+    /// whether the last sweep settled within its iterations (NaN never does)
+    ok: bool,
 }
 impl Work {
     fn new(n: usize) -> Work {
-        Work { v: vec![C::default(); n], ib: vec![C::default(); n], ii: vec![C::default(); n], room: vec![0.0; n], s0: vec![C::default(); n] }
+        Work { v: vec![C::default(); n], ib: vec![C::default(); n], ii: vec![C::default(); n], room: vec![0.0; n], s0: vec![C::default(); n], ok: true }
     }
 }
 
-/// S: complex power drawn at each node (pu, load convention). Leaves the voltages in w.v and returns the branch losses (pu).
+/// S: complex power drawn at each node (pu, load convention). Leaves the voltages in w.v, whether they settled in w.ok, and
+/// returns the branch losses (pu).
 fn sweep(nodes: &[Node], order: &[usize], s: &[C], w: &mut Work) -> f64 {
     w.v.iter_mut().for_each(|v| *v = C::new(1.0, 0.0));
+    w.ok = false;
     for _ in 0..30 {
         for ((ii, si), vi) in w.ii.iter_mut().zip(s).zip(&w.v) { *ii = si.div(*vi).conj(); }
         w.ib.iter_mut().for_each(|b| *b = C::new(0.0, 0.0));
@@ -221,7 +228,7 @@ fn sweep(nodes: &[Node], order: &[usize], s: &[C], w: &mut Work) -> f64 {
             dmax = jmax(dmax, hyp(nv.sub(w.v[i])));
             w.v[i] = nv;
         }
-        if dmax < 1e-7 { break; }
+        if dmax < 1e-7 { w.ok = true; break; }
     }
     let mut loss = 0.0;
     for (nd, b) in nodes.iter().zip(&w.ib).skip(1) { loss += nd.z.re * (b.re * b.re + b.im * b.im); }
@@ -301,6 +308,8 @@ struct Hourly {
     gen_units: Option<Vec<f64>>,
     /// battery charging from the grid (with grid charging or a frequency reserve)
     grid_to_bess: Option<Vec<f64>>,
+    /// PV and wind exported to the grid
+    grid_export: Option<Vec<f64>>,
 }
 impl Hourly {
     fn of(h: &Value) -> Hourly {
@@ -309,7 +318,7 @@ impl Hourly {
             pv_to_load: h.getv("pv_to_load"), pv_to_bess: h.getv("pv_to_bess"), bess_dis: h.getv("bess_dis"),
             gen_to_load: h.getv("gen_to_load"), gen_to_bess: h.getv("gen_to_bess"), load: h.getv("load"), pv_avail: h.getv("pv_avail"),
             wind_to_load: opt("wind_to_load"), wind_to_bess: opt("wind_to_bess"), aux: opt("aux"), gen_units: opt("gen_units"),
-            grid_to_bess: opt("grid_to_bess"),
+            grid_to_bess: opt("grid_to_bess"), grid_export: opt("grid_export"),
         }
     }
 }
@@ -320,7 +329,9 @@ fn inject(nodes: &[Node], h: &Hourly, t: usize, tan_l: f64, sb: f64, s: &mut [C]
         (Some(wl), wb) => ix(wl, t) + wb.as_ref().map_or(f64::NAN, |wb| ix(wb, t)),
         (None, _) => 0.0,
     };
-    let pv_kw = ix(&h.pv_to_load, t) + ix(&h.pv_to_bess, t) + wind;
+    let mut pv_kw = ix(&h.pv_to_load, t) + ix(&h.pv_to_bess, t) + wind;
+    // the export is PV and wind surplus the battery could not take (sim/dispatch.rs), and wind is injected with the PV here
+    if let Some(g) = &h.grid_export { pv_kw += ix(g, t); }
     let mut bess_kw = ix(&h.bess_dis, t) - ix(&h.pv_to_bess, t) - ix(&h.gen_to_bess, t) - h.wind_to_bess.as_ref().map_or(0.0, |w| ix(w, t));
     if let Some(g) = &h.grid_to_bess { bess_kw -= ix(g, t); }
     let gen_kw = ix(&h.gen_to_load, t) + ix(&h.gen_to_bess, t);
@@ -359,7 +370,7 @@ pub fn run_load_flow(p: &Value, d: &Value, sim: &Value) -> Value {
     let end_pv = nodes.iter().rposition(|nd| matches!(nd.inj, Some(Inj::Pv(_))));
     let lims: Vec<(f64, f64)> = nodes.iter().map(|nd| if nd.kind == "mv" { (0.95, 1.05) } else { (0.9, 1.1) }).collect();
     let (mut s, mut s_pv, mut w, mut w_pv) = (vec![C::default(); n], vec![C::default(); n], Work::new(n), Work::new(n));
-    let (mut kvarh, mut short_h) = (0.0, 0usize);
+    let (mut kvarh, mut short_h, mut unconv) = (0.0, 0usize, 0usize);
     for t in 0..nh {
         inject(nodes, &h, t, tan_l, sb, &mut s);
         // the PV feeder is modelled once: its losses count for every identical feeder
@@ -372,6 +383,7 @@ pub fn run_load_flow(p: &Value, d: &Value, sim: &Value) -> Value {
                 loss
             }
         };
+        if !w.ok || (net.n_feed > 1.0 && !w_pv.ok) { unconv += 1; }
         loss_h[t] = loss_kw;
         loss_tot += loss_kw;
         let mut vd = 0.0;
@@ -380,7 +392,7 @@ pub fn run_load_flow(p: &Value, d: &Value, sim: &Value) -> Value {
             vmin[i] = jmin(vmin[i], m);
             vmax[i] = jmax(vmax[i], m);
             vd += (m - 1.0).abs();
-            if m < lims[i].0 || m > lims[i].1 { viol += 1; }
+            if !(m >= lims[i].0 && m <= lims[i].1) { viol += 1; }   // a voltage that is no number is outside the limits too
         }
         vd_h[t] = vd;
         v_end[t] = end_pv.map_or(1.0, |e| hyp(w.v[e]));
@@ -405,6 +417,8 @@ pub fn run_load_flow(p: &Value, d: &Value, sim: &Value) -> Value {
         ("vmax", nums(&vmax)),
         ("lims", Value::Arr(lims.iter().map(|&(a, b)| Value::Arr(vec![Value::Num(a), Value::Num(b)])).collect())),
         ("viol", Value::Num(viol as f64)),
+        // hours whose sweep did not settle in its 30 iterations: their voltages and losses are not reliable
+        ("unconverged", Value::Num(unconv as f64)),
         ("lossTot", num(loss_tot)),
         ("hours", Value::Arr(hours)),
         ("simple", simple),
